@@ -1,5 +1,51 @@
 # Changelog
 
+## 2.0.3 — 2026-12-19
+Full code review of 2.0.2: bug fixes, cleanup and two speedups. What is collected and how each number is computed are
+unchanged, apart from the fixes below.
+
+**Fixes**
+- Unload went back to "Unload" as soon as the server answered, while the model was still stopping: llama.cpp keeps an
+  unloading model "loaded" until its process exits, which can take seconds for a large one, and a second click got
+  "model is not running". The button now says "Unloading…" until the model no longer runs (at most 30 s).
+- While one model loaded or unloaded, the other models' Load and Unload buttons looked ready but ignored the click.
+  They are disabled now, with a tooltip that says what they wait for.
+- After an outage the server's mode and build were never read again: a server that was upgraded kept its old build in
+  the sidebar footer, and one restarted in the other mode was still polled the old way, so no model was read. Both are
+  read again whenever the server is back; Events says so when either changed.
+- A `/models` read that failed (timeout, server error) was ignored without a word while the status said Connected. It is
+  in Events now, and the last list stays.
+- Two slow models at once filled Events at two lines a second: their warnings alternated, which beat the filter that
+  drops repeats. Each model is named at most once a minute.
+- A prompt still being read after a long silence (a frozen tab, a sleeping laptop) kept its line fit, whose earlier
+  points no longer lined up: 19–34 tok/s in a test of a prompt read at 768. The fit starts over now.
+- Without `--metrics`: prompt speed read 0 while a prompt was read; it is blank now and filled in once timed, as with
+  metrics. The time-per-token tile said "shows while generating" under a value, and the prompt tile never gave its
+  "per 1k tokens" figure. The note under the slots said slot detail is read only while busy, so the model could sleep;
+  without metrics it is read on every update, and the note says so.
+- A per-model `/props` read that kept failing was tried again on every poll, doubling the requests. It waits 5 s now.
+- A model removed from the server while asleep kept an open "Asleep" band.
+- The Concurrency axis labelled slot counts 0.63, 1.25, 1.88. Counts step in whole numbers now.
+- An error reply whose error is plain text (`{"error": "…"}`, as some proxies send) showed as "HTTP 500". Its text is
+  shown now.
+
+**Speed**
+- Requests time out through `AbortSignal.timeout()` instead of a page timer, which a background tab can hold back.
+- The connection status went over the whole health history twice on every redraw to count the checks and average the
+  last five (86,400 entries at a 24 h window and 1 s refresh). One pass from the newest does both.
+
+**Cleanup (no change in behaviour)**
+- The refresh and window choices are read from the Refresh and Window menus, the one list of each (the script had a
+  second copy).
+- `api()` has no controller and timer of its own. The chart's gap test drops its own record of the previous sample. The
+  prompt cache reuse tile works out its value one way, live or zoomed. A tick starts its models' polls in one loop.
+- `slotRow()` makes the reading of a server without metrics (it was inline in `pollModel()`).
+- Removed an element ID nothing used (`main`) and a shadowed variable.
+
+**Tests**
+- 12 new checks in `tests/regressions.py` (`review_2_0_3`) cover the fixes above, each failing on 2.0.2, plus one for
+  page errors. One also checks that a timeout still reads "timed out" after the `api()` change.
+
 ## 2.0.2 — 2026-12-19
 - The connection status in the top bar ("Connected · 3 ms") has the same box as the controls next to it: 32 px
   tall with 6 px corners and text at the same size, instead of a smaller pill (28 px, round ends, 12.5 px text).

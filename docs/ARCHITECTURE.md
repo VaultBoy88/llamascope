@@ -20,26 +20,27 @@ Keep the single-file artifact as the distribution format.
 
 | Section | Responsibility |
 |---|---|
-| §1 config & persistence | defaults, refresh and window choices (`INTERVALS`, `WINDOWS`), `localStorage` (versioned key `llamascope.v1`), URL params |
-| §2 API client | `api()` with timeout and bearer auth; `mq()` builds `?model=…&autoload=false` |
+| §1 config & persistence | defaults, refresh and window choices (`INTERVALS`, `WINDOWS`, read from the Refresh and Window menus, the one list of each), `localStorage` (versioned key `llamascope.v1`), URL params |
+| §2 API client | `api()` with timeout (`AbortSignal.timeout`, which a background tab doesn't hold back) and bearer auth; `mq()` builds `?model=…&autoload=false` |
 | §3 Prometheus parser | text exposition → `{name: value, _labeled: {...}}`, prefix stripped |
 | §4 ring buffer | `Series`: parallel arrays, 24 h retention, `latest()` / `current(f)` (the newest reading, if recent) and `stats()`; `COLUMNS` names every field and its CSV column; `NO_SERIES` stands in for a model never read |
 | §5 metrics engine | `derive()` (counters → rates), `slotRates()` (live per-slot speed), `statusOf()` |
-| §6 charts | `TimeChart`: canvas, DPR-aware, gaps on missing data, synced crosshair, tooltip |
+| §6 charts | `TimeChart`: canvas, DPR-aware, gaps on missing data, synced crosshair, tooltip; `yScale()` (counts step in whole numbers) |
 | §7 rendering | one `render*()` per region, all idempotent, all escape server strings |
-| §8 polling | `tick()` loop with `setTimeout` (never overlaps), generation counter to drop stale responses after reconnect |
+| §8 polling | `tick()` loop on the worker clock (`later()`, never overlaps), generation counter to drop stale responses after reconnect; `pollModel()` per model, `slotRow()` for a server without metrics |
 
 ## Data flow per tick
 
 ```
 /health ──► conn state, RTT
    │ ok
-/props (once per connection) ──► router or single-model mode
-/models ──► rail, status-change events, new-instance checks, auto-selection
+/props (on connecting, and again when the server is back) ──► router or single-model mode, build
+/models ──► rail, status-change events, new-instance checks, auto-selection (a failed read is logged; the last list stays)
    │ for every model with status "loaded", in parallel (whichever is on screen)
-/props?model (every 30 s) ──► slots, n_ctx
+/props?model (every 30 s; 5 s after a failed read) ──► slots, n_ctx
 /metrics?model ──► counters ──┐   (a failed read ends this model's poll: no /slots, no row)
 /slots?model (only if busy) ──┴─► derive() ──► that model's Series.push()
+                                  (metrics off: /slots every poll ──► slotRow())
                                                        │ all done
                                                  renderAll() draws the model on screen
 ```
@@ -81,13 +82,18 @@ readings, so both must come from the same process. A new instance is assumed, an
   server starts loading its model again.
 
 Separately, readings more than `maxRateSpanMs()` apart (90 s, or three refresh
-intervals if longer) give no rate: the next reading becomes the new baseline.
+intervals if longer) give no rate: the next reading becomes the new baseline, and a prompt
+read through the silence starts its line fit over (`METRICS.md` §3).
 `tests/instances.py` covers these cases against the mock's `/_mock/restart`.
+
+The server itself (`/props`: router or single mode, build) is read on connecting and again
+whenever it is back from an outage or a reload, since it may have been upgraded or restarted in
+the other mode. Events say so only when the mode or build changed.
 
 ## Single-model servers
 
 If `/props` has no `role: "router"`, the dashboard runs in single mode: no
-`?model=` parameter, `/v1/models` gives one entry, status is assumed loaded. While a
+`?model=` parameter, `/models` gives one entry, status is assumed loaded. While a
 single-model server loads its model, `/health` answers 503: the connection status says
 "Server is loading its model…", not "Unreachable" (nor "Connected" with empty charts, when it
 reloads after the dashboard connected). A server that was answering and starts loading again is
@@ -103,7 +109,11 @@ a new process, so every model's readings start over (`newInstance()`).
   variants, including for primary actions.
 - **A click is always answered at once.** An action that waits on the server says so on its own
   button ("Loading…", `aria-busy`, `aria-disabled`, still focusable) and ignores further clicks
-  until the result shows (Load and Unload: until a `/models` reply asked for after the server answered).
+  until the result shows (`actionShown()`). Load: a `/models` reply asked for after the server
+  answered (the router marks the model "loading" before it answers). Unload: the model no longer
+  runs; llama.cpp keeps an unloading model "loaded" until its process exits, so the first reply
+  after the answer still shows it running (at most 30 s). Meanwhile every other action button is
+  `disabled` with a title that says what it waits for: a button that looks ready never ignores a click.
 
 ## Rendering rules
 
@@ -141,6 +151,8 @@ a new process, so every model's readings start over (`newInstance()`).
   the live window, and re-grouping on every redraw makes the line wobble.
   Missing polls stay gaps. A gap is more than 3.5 polls (at least 8 s) without a sample,
   judged by each sample's own refresh interval (`Series.iv`), never the current one.
+- The y axis has 4 steps from 0 to a round maximum (`yScale()`). A chart of counts (`whole`:
+  Concurrency) steps in whole numbers instead: one gridline per unit up to 5, else 4 or 5 steps.
 - In dense views the hover tooltip describes the bucket under the pointer (span, average,
   range), so it always matches what the line shows.
 - Use `Series.clear()` to empty a history; it keeps the parallel arrays in step.
@@ -177,7 +189,9 @@ a new process, so every model's readings start over (`newInstance()`).
   to one interval; a model still waiting (`p.inflight`) is skipped next time rather
   than asked twice, so one hung instance can't stall the rest. The next tick starts one
   interval after the last one started. `Series.push()` refuses a time that isn't newer
-  than its last reading, so a late reply can't land out of order.
+  than its last reading, so a late reply can't land out of order. Events names a model whose poll
+  has waited more than 5 s at most once a minute per model (`p.slowAt`), however many are slow at
+  once: `logEvent()` only drops a repeat of the latest event, which alternating models never are.
 - Every request carries the connection generation (`gen`). After a reconnect,
   replies for the old connection come back as `STALE` and are dropped.
 - Every per-model reset (`resetInstance()`) bumps that model's `epoch`. A poll checks it after each

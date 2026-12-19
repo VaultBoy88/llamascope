@@ -136,6 +136,13 @@ first (which skips the idle timer) and only reads `/slots` when
 to capture each slot's final counts. This is a setting. A poll whose `/metrics` read
 fails (timeout, error) reads nothing else and records nothing.
 
+**Without `--metrics`, the slots are the only source**, so `/slots` is read on every poll
+(the note under the slots says so: such a model can't go to sleep while the dashboard is open). Generation
+throughput and time per token come from `n_decoded` as above, busy slots from `is_processing`,
+and prompt speed from the same line fit, blank and flagged until it can be timed and then filled
+in, but with no counters to end on: the blanks keep the fit's last estimate. Waiting requests,
+prompt cache reuse and speculative decoding need the counters and stay empty.
+
 **Never auto-load.** Every per-model GET carries `autoload=false`. Loading and
 unloading only happen from the explicit buttons, and unload asks first.
 
@@ -213,6 +220,10 @@ therefore runs through the whole prompt and shows only measured speeds. This is 
 history is changed after the fact (`fillPromptBlanks()`). A prompt that is never timed (unloaded
 mid-read, say) stays blank: the line breaks there, the tooltip says why, and the next stretch of data
 rises from 0 at its first point. Tokens read before the prompt was first seen are left out: when they were read is unknown.
+For the same reason, a prompt still being read after a silence longer than the rate span (90 s, or
+three refreshes: a frozen tab, a sleeping laptop) starts its fit over, as if first seen then: the
+batches read during the silence weren't seen, so the earlier points no longer line up with the new
+ones (kept, they pulled the speed far down: 19–34 tok/s for a prompt read at 768).
 Seconds are printed with 6 significant digits, so on a long-running server a very short
 prompt can't be timed from the counter (Δ seconds below 20× the print step): that point is
 blank too (`pfUnknown` = 2). The chart is a speed, so it doesn't add up to prompt tokens; the

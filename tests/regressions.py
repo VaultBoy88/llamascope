@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Regression tests for Llamascope. Each check is a bug found in a release review (1.0, 1.1, 2.0, 2.0 final, 2.0.1).
+Regression tests for Llamascope. Each check is a bug found in a release review (1.0, 1.1, 2.0, 2.0 final, 2.0.1, 2.0.3).
 
   pip install playwright && playwright install chromium
   python3 tests/regressions.py
@@ -17,7 +17,7 @@ import urllib.request
 from playwright.async_api import async_playwright
 
 import harness
-from harness import EMBED, GEMMA, LLAMA, QWEN, check, finish, open_page, start, stop
+from harness import EMBED, GEMMA, LLAMA, QWEN, check, finish, mock_client, open_page, start, stop
 
 PAGE = "http://127.0.0.1:8790/llamascope.html"
 MOCK = "http://127.0.0.1:8791"
@@ -238,6 +238,7 @@ async def main():
         await review_2_0(browser)
         await review_final(browser)
         await review_2_0_1(browser)
+        await review_2_0_3(browser)
 
         # Long prefill on an idle server: live prompt speed, no false latency
         pg = await page(f"{PAGE}?server=http://127.0.0.1:8795&interval=1000&model={QWEN}")
@@ -577,6 +578,145 @@ async def review_2_0_1(browser):
     check("mock: embeddinggemma has its own weights and no image input; a POST body that isn't a JSON object gets a 400",
           gib < 1 and mods == ["text"] and code == 400, f"{gib:.2f} GiB, {mods}, {code}")
     check("no page errors in the 2.0.1 review checks", not errors, str(errors[:2]))
+
+
+async def review_2_0_3(browser):
+    """Bugs found in the 2.0.3 code review. Each fails on 2.0.2. JS checks return their error as text, so they fail rather than stop the run."""
+    errors = []
+    ctx = await browser.new_context(viewport={"width": 1500, "height": 1000}); pg = await ctx.new_page()
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    js = lambda body: pg.evaluate(f"async () => {{ try {{ {body} }} catch (e) {{ return 'error: ' + e.message; }} }}")
+    await pg.goto(PAGE); await pg.wait_for_timeout(400)  # not connected: these checks drive the code directly, with a stand-in server and clock
+    stub = """const real = api, realNow = Date.now; let t = realNow() - 60000; Date.now = () => t;
+        const restore = () => { api = real; Date.now = realNow; };"""
+
+    # metrics turned off: prompt speed read 0 while a prompt was read, instead of blank and filled in once timed
+    got = await js(stub + """const m = { id: "unit/no-metrics", status: { value: "loaded" } }, p = per(m.id); let proc = 0;
+        api = async path => path.startsWith("/metrics") ? { ok: false, status: 501, data: null, error: "off" }
+          : path.startsWith("/slots") ? { ok: true, status: 200, data: [{ id: 0, id_task: 7, is_processing: true, n_prompt_tokens_processed: proc, next_token: [{ n_decoded: 0 }] }] }
+          : { ok: true, status: 200, data: { total_slots: 1 } };
+        try { for (let k = 0; k < 9; k++) { proc = 768 * k; await pollModel(m, S.gen); t += 1000; } } finally { restore(); }
+        return p.series.v.prefill.map((v, i) => [Number.isFinite(v) ? Math.round(v) : null, p.series.v.pfUnknown[i] || 0]);""")
+    check("metrics off: a prompt's speed is blank while it can't be timed and filled in once it is, never 0",
+          got == [[768, 3]] * 4 + [[768, 0]] * 4, str(got))
+
+    # a /props read that keeps failing was tried again on every poll (twice the requests)
+    got = await js(stub + """const m = { id: "unit/props-fail", status: { value: "loaded" } }; let props = 0;
+        api = async path => { if (path.startsWith("/props")) props++; return { ok: false, status: 500, data: null, error: "HTTP 500" }; };
+        try { for (let k = 0; k < 4; k++) { await pollModel(m, S.gen); t += 1000; } } finally { restore(); }
+        return props;""")
+    check("a failing /props is tried again after a pause, not on every poll", got == 1, f"{got} /props reads in 4 polls")
+
+    # a prompt read through a long silence (a frozen tab) kept its line fit, whose earlier points no longer lined up: far too slow
+    got = await js("""const p = per("unit/pf-silence"), t0 = Date.now() - 300000, out = [];
+        const sl = proc => [{ id: 0, id_task: 9, is_processing: true, n_prompt_tokens_processed: proc, next_token: [{ n_decoded: 0 }] }];
+        for (let k = 0; k <= 6; k++) slotRates(p, sl(768 * k), t0 + k * 1000);   // 768 tok/s, timed
+        const g = 126; slotRates(p, sl(768 * g), t0 + g * 1000);                   // 120 s unseen, still reading
+        for (let k = g + 1; k <= g + 6; k++) { const r = slotRates(p, sl(768 * k), t0 + k * 1000); out.push(Number.isFinite(r?.prefillRate) ? Math.round(r.prefillRate) : null); }
+        return out;""")
+    check("a prompt read through a long silence is timed afresh (no speed until 4 new batches, then the real 768)",
+          got == [None, None, None, None, 768, 768], str(got))
+
+    # a model removed from the server while asleep kept an open asleep band
+    got = await js("""updateModels([{ id: "unit/asleep", status: { value: "sleeping" } }]); updateModels([]);
+        const s = S.sleep["unit/asleep"]; return !!s && s.length === 1 && s[0][1] !== null;""")
+    check("a model removed while asleep has its asleep period closed", got is True, str(got))
+
+    # Concurrency labelled slot counts 0.63, 1.25, 1.88
+    got = await js("""const keep = S.selected, id = "unit/axis", p = per(id); p.props = { total_slots: 2 };
+        p.series.push(Date.now() - 1000, { busy: 1, deferred: 0, capacity: 2 }); S.selected = id;
+        const c = CHARTS.find(x => x.host.id === "ch-conc"), ctx = c.ctx, o = ctx.fillText, labels = [];
+        ctx.fillText = function (s, x, y) { if (this.textAlign === "right") labels.push(s); return o.call(this, s, x, y); };
+        try { c.draw(); } finally { ctx.fillText = o; S.selected = keep; } return labels;""")
+    check("the Concurrency axis steps in whole slots", got == ["0", "1", "2", "3"], str(got))
+
+    # while one model loads or unloads, another model's button looked ready but ignored the click
+    got = await js("""const keep = [S.mode, S.models, S.selected, S.busyAct];
+        S.mode = "router"; S.models = [{ id: "a/one", status: { value: "loaded" } }, { id: "b/two", status: { value: "unloaded" } }];
+        S.busyAct = { id: "a/one", act: "unload", doneAt: 0 }; S.selected = "b/two"; renderHero();
+        const b = document.querySelector("#heroActions button"), out = [b.textContent, b.disabled, b.title];
+        [S.mode, S.models, S.selected, S.busyAct] = keep; renderAll(); return out;""")
+    check("while another model loads or unloads, a button that can't act now is disabled and says why",
+          got == ["Load model", True, "Waiting for one to unload"], str(got))
+
+    # metrics off: the slots note said slot detail refreshes only while busy, so the model could sleep (it is read every poll)
+    got = await js("""const keep = [S.models, S.selected, S.conn.state, S.baseUrl], id = "unit/slots-note", p = per(id);
+        S.baseUrl = "http://127.0.0.1:8797"; S.conn.state = "up"; S.models = [{ id, status: { value: "loaded" } }]; S.selected = id;
+        p.caps.metrics = false; p.caps.slots = true; p.slots = [{ id: 0, n_ctx: 100, is_processing: false }];
+        renderSlots(); const note = document.getElementById("slotsNote").textContent;
+        [S.models, S.selected, S.conn.state, S.baseUrl] = keep; renderAll(); return note;""")
+    check("metrics off: the slots note says slot detail is read on every update and keeps the model awake",
+          got.startswith("Without metrics") and "from going to sleep" in got, got)
+
+    # an error reply whose error is plain text (some proxies) showed as "HTTP 500"; and a timeout still reads "timed out"
+    async def odd(route):
+        if route.request.url.endswith("/slow"): await asyncio.sleep(1.5)
+        try: await route.fulfill(status=500, json={"error": "quota exceeded"}, headers={"Access-Control-Allow-Origin": "*"})
+        except Exception: pass  # the page gave up on /slow already
+
+    await pg.route("http://127.0.0.1:8797/**", odd)
+    got = await js("""S.baseUrl = "http://127.0.0.1:8797"; try { return [(await api("/x")).error, (await api("/slow", { timeout: 300 })).error]; }
+        finally { S.baseUrl = ""; }""")
+    check("an error given as plain text is shown as is; a timeout reads 'timed out'", got == ["quota exceeded", "timed out"], str(got))
+    await ctx.close()
+
+    # after an outage the server's mode and build were never read again (an upgrade kept the old build); a /models that
+    # failed was ignored without a word
+    ctx = await browser.new_context(); pg = await ctx.new_page(); pg.on("pageerror", lambda e: errors.append(str(e)))
+    srv = {"down": False, "build": "b1", "models_fail": False}; H = {"Access-Control-Allow-Origin": "*"}
+    async def single(route):
+        u = route.request.url.split("?")[0]
+        if u.endswith("/health"): return await (route.abort() if srv["down"] else route.fulfill(json={"status": "ok"}, headers=H))
+        if u.endswith("/props"): return await route.fulfill(json={"total_slots": 1, "default_generation_settings": {"n_ctx": 4096}, "build_info": srv["build"]}, headers=H)
+        if u.endswith("/models"):
+            if srv["models_fail"]: return await route.fulfill(status=500, json={"error": {"code": 500, "message": "boom"}}, headers=H)
+            return await route.fulfill(json={"data": [{"id": "single.gguf"}]}, headers=H)
+        if u.endswith("/metrics"): return await route.fulfill(headers=H, body="llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n"
+            "llamacpp:prompt_tokens_total 10\nllamacpp:tokens_predicted_total 10\nllamacpp:n_decode_total 10\n")
+        await route.fulfill(status=404, headers=H)
+    await pg.route("http://127.0.0.1:8797/**", single)
+    await pg.goto(f"{PAGE}?server=http://127.0.0.1:8797&interval=1000"); await pg.wait_for_timeout(2000)
+    connected = "(() => S.events.filter(e => e.msg.startsWith('Connected to')).length)()"
+    for build in ("b1", "b2"):  # back with the same build, then upgraded
+        srv["down"] = True; await pg.wait_for_timeout(1800)
+        srv["build"], srv["down"] = build, False; await pg.wait_for_timeout(2200)
+        if build == "b1": same = await pg.evaluate(connected)
+    got = await pg.evaluate(f"[{connected}, document.getElementById('railFoot').textContent.includes('build b2'), S.conn.state]")
+    check("back after an outage, the server's mode and build are read again (logged only when they changed)",
+          same == 1 and got == [2, True, "up"], f"after same build: {same}; after upgrade: {got}")
+    srv["models_fail"] = True; await pg.wait_for_timeout(1800)
+    ev = await pg.evaluate("S.events.map(e => e.msg)")
+    check("a /models reply that fails is reported", any("model list (boom)" in e for e in ev), str(ev[:3]))
+    await ctx.close()
+
+    # two slow models at once: their warnings alternated, which beat the repeat filter, so Events filled at two lines a second
+    mock = mock_client(MOCK)
+    ctx = await browser.new_context(); pg = await ctx.new_page(); pg.on("pageerror", lambda e: errors.append(str(e)))
+    await pg.goto(f"{PAGE}?server={MOCK}&interval=1000&model={GEMMA}"); await pg.wait_for_timeout(2500)
+    for m in (GEMMA, QWEN): mock("/_mock/stall", {"model": m, "seconds": 7, "for": 9})
+    await pg.wait_for_timeout(9500)
+    slow = await pg.evaluate("S.events.filter(e => e.msg.includes('slow to answer')).map(e => e.msg)")
+    check("two slow models are each named once a minute, not on every refresh",
+          len(slow) == 2 and any("gemma-3-4b-it" in e for e in slow) and any("Qwen3-30B" in e for e in slow), f"{len(slow)} events: {slow[:4]}")
+    await pg.wait_for_timeout(7500)  # let the stalled replies come back
+
+    # Unload: llama.cpp keeps an unloading model "loaded" until its process exits; the button offered Unload again meanwhile
+    pg.on("dialog", lambda d: asyncio.ensure_future(d.accept()))
+    cors = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "*"}
+    async def accepted(route):  # the server says yes, and the model keeps running (still exiting)
+        if route.request.method == "OPTIONS": return await route.fulfill(status=204, headers=cors)
+        await route.fulfill(json={"success": True}, headers=cors)
+    await pg.route("**/models/unload", accepted)
+    await pg.click("[data-act=unload]"); await pg.wait_for_timeout(3000)
+    held = await pg.evaluate("(b => [b?.textContent, b?.getAttribute('aria-busy')])(document.querySelector('#heroActions button'))")
+    await pg.unroute("**/models/unload")
+    await pg.evaluate("S.busyAct = null; renderAll();")
+    await pg.click("[data-act=unload]"); await pg.wait_for_timeout(3000)  # a real unload: the mock's process exits after 0.5 s
+    done = await pg.evaluate("[S.busyAct, document.querySelector('#heroActions button')?.textContent]")
+    check("Unload says 'Unloading…' until the model has stopped running, then offers Load",
+          held == ["Unloading…", "true"] and done == [None, "Load model"], f"while exiting {held}, after {done}")
+    await ctx.close()
+    check("no page errors in the 2.0.3 review checks", not errors, str(errors[:2]))
 
 
 if __name__ == "__main__":

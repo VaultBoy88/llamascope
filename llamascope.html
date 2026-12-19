@@ -446,7 +446,7 @@ dialog .actions { display: flex; flex-direction: row-reverse; justify-content: f
       <div class="rail-foot" id="railFoot">Enter a server URL to begin.</div>
     </aside>
 
-    <main id="main">
+    <main>
       <section class="hero" aria-label="Selected model">
         <div class="hero-text">
           <div class="org" id="heroOrg">llama.cpp</div>
@@ -566,13 +566,15 @@ dialog .actions { display: flex; flex-direction: row-reverse; justify-content: f
 <script>
 "use strict";
 /* ═════════════════════════ §1 config & persistence ═════════════════════════ */
-const VERSION = "2.0.2";
+const VERSION = "2.0.3";
 const RETENTION_SEC = 24 * 3600;     // history kept in memory per model, whatever the visible window
 const CACHE_WINDOW_SEC = 120;         // window for the live prompt-cache reuse tile
-const PROPS_REFRESH_MS = 30000;
+const PROPS_REFRESH_MS = 30000;       // a model's /props is read again this often…
+const PROPS_RETRY_MS = 5000;          // …or this soon after a failed read
 const REQUEST_TIMEOUT_MS = 8000;
-const INTERVALS = [1000, 2000, 5000, 10000, 30000];                    // refresh choices, ms (the Refresh menu)
-const WINDOWS = [60, 300, 900, 1800, 3600, 7200, 14400, 28800, 86400]; // window choices, s (the Window menu)
+/** Refresh (ms) and window (s) choices: the Refresh and Window menus are the one list of each. */
+const menuValues = id => [...document.getElementById(id).options].map(o => +o.value);
+const INTERVALS = menuValues("intervalSel"), WINDOWS = menuValues("windowSel");
 
 const DEFAULTS = {
   servers: [], lastServer: "", interval: 2000, window: 900, theme: null,
@@ -622,26 +624,25 @@ const STALE = Object.freeze({ ok: false, status: 0, data: null, ms: 0, error: "s
 /** gen: the connection generation the caller belongs to; replies for an older connection are dropped. */
 async function api(path, { method = "GET", body, timeout = REQUEST_TIMEOUT_MS, text = false, gen = S.gen } = {}) {
   if (gen !== S.gen) return STALE;
-  const base = S.baseUrl;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
   const headers = {};
-  if (S.apiKey) headers["Authorization"] = "Bearer " + S.apiKey;
+  if (S.apiKey) headers.Authorization = "Bearer " + S.apiKey;
   if (body) headers["Content-Type"] = "application/json";
   const t0 = performance.now();
+  let res, ms, raw;
   try {
-    const res = await fetch(base + path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: ctrl.signal, cache: "no-store" });
-    const ms = performance.now() - t0;
-    const raw = await res.text();
-    if (gen !== S.gen) return STALE;
-    // JSON, unless text was asked for; an error reply is read as JSON either way, for its message
-    let data = raw;
-    if (!text || !res.ok) try { data = JSON.parse(raw); } catch { data = text ? raw : null; }
-    return { ok: res.ok, status: res.status, data, ms, error: res.ok ? null : data?.error?.message || `HTTP ${res.status}` };
+    // AbortSignal.timeout: unlike a page timer, not held back in a background tab
+    res = await fetch(S.baseUrl + path, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(timeout), cache: "no-store" });
+    ms = performance.now() - t0; // round trip: until the reply's headers
+    raw = await res.text();
   } catch (e) {
-    if (gen !== S.gen) return STALE;
-    return { ok: false, status: 0, data: null, ms: performance.now() - t0, error: e.name === "AbortError" ? "timed out" : "network error" };
-  } finally { clearTimeout(timer); }
+    return gen !== S.gen ? STALE : { ok: false, status: 0, data: null, ms: performance.now() - t0, error: e.name === "TimeoutError" ? "timed out" : "network error" };
+  }
+  if (gen !== S.gen) return STALE;
+  // JSON, unless text was asked for; an error reply is read as JSON either way, for its message
+  let data = raw;
+  if (!text || !res.ok) try { data = JSON.parse(raw); } catch { data = text ? raw : null; }
+  const err = data?.error; // llama.cpp: { error: { message } }; some proxies: { error: "…" }
+  return { ok: res.ok, status: res.status, data, ms, error: res.ok ? null : (typeof err === "string" ? err : err?.message) || `HTTP ${res.status}` };
 }
 /** Query string that targets one model in router mode without ever triggering a load. */
 function mq(id) { return S.mode === "router" ? `?model=${encodeURIComponent(id)}&autoload=false` : ""; }
@@ -718,9 +719,12 @@ const S = {
   conn: { state: "idle", rtt: NaN, health: [], authFailed: false, lastError: "" },
   per: {}, sleep: {}, events: [], hoverT: null,
 };
-/** Per-model state: its history, and what was learned from the process now serving it (see resetInstance). */
+/**
+ * Per-model state: its history, and what was learned from the process now serving it (see resetInstance).
+ * inflight: a poll is waiting for this model (since inflightSince); slowAt: when Events last said it was slow to answer.
+ */
 function per(id) {
-  if (!S.per[id]) resetInstance(S.per[id] = { id, series: new Series(FIELDS), port: null, inflight: false, inflightSince: 0, epoch: 0 });
+  if (!S.per[id]) resetInstance(S.per[id] = { id, series: new Series(FIELDS), port: null, inflight: false, inflightSince: 0, slowAt: 0, epoch: 0 });
   return S.per[id];
 }
 /**
@@ -729,7 +733,7 @@ function per(id) {
  */
 function resetInstance(p) {
   Object.assign(p, {
-    epoch: p.epoch + 1, prev: null, metrics: null, props: null, propsAt: 0, caps: { metrics: null, slots: null },
+    epoch: p.epoch + 1, prev: null, metrics: null, props: null, propsDue: 0, caps: { metrics: null, slots: null },
     slots: null, slotsPrev: null, slotSpeeds: {}, slotPrefill: {}, pfAcc: {}, pfFill: null, wasBusy: false, lastIdleT: 0,
     win: [], cacheTotals: null, liveWin: [], specLast: null, specNow: null,
     decodeSpeed: NaN, prefillSpeed: NaN, batch: NaN,
@@ -918,8 +922,10 @@ function slotRates(p, slots, t) {
   p.slotSpeeds = {}; p.slotPrefill = {};
   if (!prev) return null;
   const idleSince = p.lastIdleT > prev.t, dt = (t - prev.t) / 1000, dtNew = (t - Math.max(prev.t, p.lastIdleT)) / 1000;
-  // idle polls (no slot read) still count as seeing the model; only a real silence voids the rates (dtNew <= dt)
-  if (!(dtNew > 0) || dtNew * 1000 > maxRateSpanMs()) return null;
+  if (!(dtNew > 0)) return null;
+  // idle polls (no slot read) still count as seeing the model; only a real silence voids the rates (dtNew <= dt). A prompt
+  // read through it starts its line fit over: the batches read meanwhile are unseen, so the fit's earlier points no longer line up
+  if (dtNew * 1000 > maxRateSpanMs()) { p.pfAcc = {}; return null; }
   let genRate = 0, genTok = 0, genSlots = 0, speedSum = 0, prefillTok = 0, prefillRate = 0, prefillSlots = 0, prefillUnknown = false;
   for (const s of slots) {
     if (s.id_task === undefined) continue; // a slot that never ran a task
@@ -985,6 +991,14 @@ function niceMax(v) {
   if (!(v > 0)) return 1;
   const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e;
   return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * e;
+}
+/** The y axis for values up to top: its maximum and number of gridline steps. Counts (whole) step in whole numbers,
+    never "1.88 busy slots": one step per unit up to 5, else 4 or 5 steps, whichever divides the round maximum. */
+function yScale(top, whole) {
+  if (!whole) return { ymax: niceMax(top), n: 4 };
+  if (top <= 5) { const ymax = Math.max(2, Math.ceil(top)); return { ymax, n: ymax }; }
+  const ymax = niceMax(top);
+  return { ymax, n: ymax % 4 === 0 ? 4 : 5 };
 }
 const CHARTS = [];
 /* View range shared by every chart. Live: the last cfg.window seconds, sliding.
@@ -1100,16 +1114,16 @@ class TimeChart {
     // y domain
     let vmax = 0, any = false;
     for (const s of o.series) { const vs = ser.v[s.key]; for (let i = i0; i < i1; i++) { const x = vs[i]; if (x === x) { any = true; if (x > vmax) vmax = x; } } }
-    const refs = (o.refs ? o.refs(p) : []).filter(r => Number.isFinite(r.value));
+    const refs = (o.refs ? o.refs(p) : []).filter(rf => Number.isFinite(rf.value));
     for (const rf of refs) if (rf.value > vmax && rf.include !== false) vmax = rf.value;
     const fixed = o.yMax ? o.yMax(vmax) : NaN; // a chart with a known ceiling ends there
-    const ymax = fixed > 0 && fixed >= vmax ? fixed : niceMax(vmax * 1.08 || (o.minMax || 1));
+    const { ymax, n: steps } = fixed > 0 && fixed >= vmax ? { ymax: fixed, n: 4 } : yScale(vmax * 1.08 || o.minMax || 1, o.whole);
     const X = t => l + ((t - t0) / (t1 - t0)) * w, Y = v => top + h - (v / ymax) * h;
 
     // grid + y labels
     ctx.strokeStyle = line; ctx.lineWidth = 1; ctx.fillStyle = text3; ctx.textAlign = "right"; ctx.textBaseline = "middle";
-    for (let i = 0; i <= 4; i++) {
-      const v = (ymax / 4) * i, y = Math.round(Y(v)) + 0.5;
+    for (let i = 0; i <= steps; i++) {
+      const v = (ymax / steps) * i, y = Math.round(Y(v)) + 0.5;
       ctx.beginPath(); ctx.moveTo(l, y); ctx.lineTo(l + w, y); ctx.stroke();
       ctx.fillText(fmtAxis(v), l - 8, y);
     }
@@ -1163,18 +1177,18 @@ class TimeChart {
     // may name a flag field (why) for blanks with a known reason, which the tooltip explains, and may ask that
     // each stretch of data rise from 0 (rise), so a stretch that starts after a break never starts in mid-air.
     ctx.save(); ctx.beginPath(); ctx.rect(l, top - 2, w, h + 4); ctx.clip();
-    // a gap is more than 3.5 polls (at least 8 s) without a sample, judged by each sample's own refresh interval
-    const isGap = (i, prevT) => ser.t[i] - prevT > Math.max(Math.max(ser.iv[i] || cfg.interval, ser.iv[i - 1] || cfg.interval) * 3.5, 8000);
+    // a gap: more than 3.5 polls (at least 8 s) since the sample before, judged by each sample's own refresh interval
+    const isGap = i => ser.t[i] - ser.t[i - 1] > Math.max(Math.max(ser.iv[i] || cfg.interval, ser.iv[i - 1] || cfg.interval) * 3.5, 8000);
     for (const s of o.series) {
       const col = css(s.color), vs = ser.v[s.key];
-      const segs = []; let cur = [], prevT = null, b = null;
+      const segs = []; let cur = [], b = null;
       // a segment is a list of [x, value, min, max]; min/max equal the value when not dense
       const flush = () => { if (b) { cur.push([X((b.k + 0.5) * bucketMs), b.sum / b.n, b.min, b.max]); b = null; } };
       const endSeg = () => { flush(); if (cur.length) segs.push(cur); cur = []; };
       for (let i = i0; i < i1; i++) {
         const t = ser.t[i], v = vs[i];
-        if (v !== v || (prevT !== null && isGap(i, prevT))) { endSeg(); if (v !== v) { prevT = null; continue; } }
-        prevT = t;
+        if (v !== v) { endSeg(); continue; }  // a blank breaks the line
+        if (i > i0 && isGap(i)) endSeg();
         if (!dense) { cur.push([X(t), v, v, v]); continue; }
         const k = Math.floor(t / bucketMs);
         if (b && k !== b.k) flush();
@@ -1417,13 +1431,16 @@ function renderConn() {
   if (urlPending()) { state = "pending"; text = "Press Enter to connect"; }
   else if (S.paused) { state = "paused"; text = "Paused"; }
   else if (c.state === "up") {
-    const ok = c.health.filter(h => h.ok).length;
     // slow = the last 5 successful checks average above the warning threshold (one slow check doesn't count)
-    const recent = c.health.filter(h => h.ok && Number.isFinite(h.ms)).slice(-5), avg = recent.reduce((a, h) => a + h.ms, 0) / (recent.length || 1);
-    const slow = recent.length >= 3 && avg >= cfg.thresholds.rttWarn;
+    let ok = 0, n = 0, sum = 0;
+    for (let i = c.health.length - 1; i >= 0; i--) {
+      const h = c.health[i]; if (!h.ok) continue;
+      ok++; if (n < 5 && Number.isFinite(h.ms)) { n++; sum += h.ms; }
+    }
+    const avg = sum / (n || 1), slow = n >= 3 && avg >= cfg.thresholds.rttWarn;
     text = slow ? "Slow to respond" : "Connected";
     if (slow) state = "slow";
-    title = `${slow ? `Average response over the last ${recent.length} checks is ${fmtNum(avg, 0)} ms, above the ${fmtNum(cfg.thresholds.rttWarn, 0)} ms warning. ` : ""}Health checks OK: ${ok} of ${c.health.length} in the last ${fmtSpan(cfg.window)}`;
+    title = `${slow ? `Average response over the last ${n} checks is ${fmtNum(avg, 0)} ms, above the ${fmtNum(cfg.thresholds.rttWarn, 0)} ms warning. ` : ""}Health checks OK: ${ok} of ${c.health.length} in the last ${fmtSpan(cfg.window)}`;
   } else if (c.state === "down") text = c.authFailed ? "API key rejected" : "Unreachable";
   else if (c.state === "connecting") text = "Connecting…";
   else if (c.state === "loading") text = "Server is loading its model…";
@@ -1550,9 +1567,11 @@ function renderHero() {
   const outs = arr(m.architecture?.output_modalities).filter(x => x !== "text");
   if (outs.length) c.push(`<span class="chip">Output: <b>${esc(outs.join(", "))}</b></span>`);
   setHtml(chips, c.join(""));
-  const busy = S.busyAct?.id === m.id ? S.busyAct.act : null;
-  const action = (act, label, busyLabel) => (busy === act
+  // the action under way says so on its own button; while it is, any other is disabled and says why (a click would be ignored)
+  const b = S.busyAct;
+  const action = (act, label, busyLabel) => (b?.id === m.id && b.act === act
     ? `<button class="btn" data-act="${act}" aria-disabled="true" aria-busy="true">${busyLabel}</button>`
+    : b ? `<button class="btn" data-act="${act}" disabled title="${esc(`Waiting for ${shortName(b.id)} to ${b.act}`)}">${label}</button>`
     : `<button class="btn" data-act="${act}">${label}</button>`);
   const hadFocus = actions.contains(document.activeElement);
   if (S.mode !== "router") setHtml(actions, "");
@@ -1597,10 +1616,10 @@ function renderKpis() {
   const pre = cur("prefill"), ps = p?.prefillSpeed;
   const tpot = cur("tpot");
   const busy = cur("busy"), deferred = cur("deferred"), dq = st("deferred");
-  // cache reuse: the last 2 min when live (with the latest reading, like every tile); when zoomed, the range's own prompts
-  const ct = !vr.live ? { cached: st("pCached").sum, processed: st("pTok").sum } : now ? p.cacheTotals : null;
-  const total = ct ? ct.cached + ct.processed : 0;
-  const cache = vr.live ? cur("cache") : total > 0 ? ct.cached / total : NaN;
+  // cache reuse: the last 2 min when live (the totals behind the latest reading, so a gap shows as a dash like every
+  // tile); when zoomed, the range's own prompts
+  const ct = vr.live ? (now ? p.cacheTotals : null) : { cached: st("pCached").sum, processed: st("pTok").sum };
+  const total = ct ? ct.cached + ct.processed : 0, cache = total > 0 ? ct.cached / total : NaN;
   const cacheSub = vr.live && !now ? "no data"
     : total > 0 ? `<b>${fmtNum(ct.cached, 0)}</b> of <b>${fmtNum(total, 0)}</b> tokens ${vr.live ? "(2 min)" : "over the zoomed range"}`
     : `no prompts ${vr.live ? "in 2 min" : "in the zoomed range"}`;
@@ -1720,8 +1739,9 @@ function renderSlots() {
     </div>`;
   });
   setHtml(el, `<div class="lane head"><span>Slot</span><span>State</span><span>Context window</span><span class="r">Tokens in context</span><span class="r">Speed</span><span class="r task">Last task</span></div>` + rows.join(""));
-  note.textContent = p.caps.slots === false ? "" : cfg.slotsWhenBusy
-    ? "Slot detail refreshes only while the model is busy, so an idle model can still go to sleep. Idle slots show their last request."
+  note.textContent = p.caps.slots === false ? ""
+    : p.caps.metrics === false ? "Without metrics, slot detail is the only source, so it refreshes on every update. This keeps the model from going to sleep."
+    : cfg.slotsWhenBusy ? "Slot detail refreshes only while the model is busy, so an idle model can still go to sleep. Idle slots show their last request."
     : "Slot detail refreshes on every update. This keeps the model from going to sleep.";
 }
 
@@ -1801,13 +1821,18 @@ function renderAll() {
 }
 
 /* ═════════════════════════ §8 polling loop & wiring ═════════════════════════ */
-/** Router or single-model server, from /props. Returns the reply, so the caller can tell why it failed. */
+/**
+ * Router or single-model server, from /props: on connecting, and again whenever the server comes back (it may have been
+ * upgraded, or restarted in the other mode). Logged when first learned or when it changed. Returns the reply, so the
+ * caller can tell why it failed.
+ */
 async function detectMode(gen) {
   const r = await api("/props", { gen });
   if (!r.ok) return r;
-  S.routerProps = r.data && typeof r.data === "object" ? r.data : {};
-  S.mode = S.routerProps.role === "router" ? "router" : "single";
-  logEvent("info", `Connected to ${S.baseUrl} (${S.mode === "router" ? "router mode" : "single-model server"}${S.routerProps.build_info ? ", build " + S.routerProps.build_info : ""}).`);
+  const props = r.data && typeof r.data === "object" ? r.data : {}, mode = props.role === "router" ? "router" : "single";
+  if (mode !== S.mode || props.build_info !== S.routerProps?.build_info)
+    logEvent("info", `Connected to ${S.baseUrl} (${mode === "router" ? "router mode" : "single-model server"}${props.build_info ? ", build " + props.build_info : ""}).`);
+  S.routerProps = props; S.mode = mode;
   return r;
 }
 
@@ -1828,7 +1853,7 @@ function updateModels(list) {
     }
     if (was && was !== st) logEvent(st === "loaded" ? "good" : st === "failed" ? "critical" : "info", `${shortName(m.id)}: ${statusLabel(was)} → ${statusLabel(st)}.`);
   }
-  for (const id of prev.keys()) logEvent("info", `${shortName(id)} was removed from the server.`);
+  for (const id of prev.keys()) { noteSleep(id, false, now); logEvent("info", `${shortName(id)} was removed from the server.`); }
   // selection: keep the user's pick; otherwise follow the first loaded model
   const cur = selectedModel();
   if (!cur) { S.selected = null; S.userPicked = false; }
@@ -1851,10 +1876,12 @@ async function pollModel(m, gen) {
   // A reply that comes back after a reconnect, or after this model's readings started over (a restart, a status
   // change, a lost connection), may describe the process before: it must not become the new one's first reading.
   const gone = () => gen !== S.gen || p.epoch !== epoch;
-  if (!p.props || Date.now() - p.propsAt > PROPS_REFRESH_MS) {
+  if (Date.now() >= p.propsDue) { // a failed read is tried again a little later, not on every poll
     const r = await api("/props" + q, { gen });
     if (gone()) return;
-    if (r.ok && r.data && typeof r.data === "object") { p.props = r.data; p.propsAt = Date.now(); }
+    const ok = r.ok && r.data && typeof r.data === "object";
+    if (ok) p.props = r.data;
+    p.propsDue = Date.now() + (ok ? PROPS_REFRESH_MS : PROPS_RETRY_MS);
   }
   const t = Date.now(); // the reading's time: rates divide by the time between readings, so not before a slow /props
   let met = null;
@@ -1882,14 +1909,20 @@ async function pollModel(m, gen) {
     p.slotSpeeds = {}; p.slotPrefill = {}; p.lastIdleT = t;
     si = IDLE_SLOTS;
   }
-  if (met) {
-    const row = derive(p, met, t, si);
-    row.rtt = S.conn.rtt;
-    p.series.push(t, row);
-  } else if (si) { // metrics turned off: what the slots show
-    p.series.push(t, { gen: si.genRate, prefill: si.prefillRate || 0, busy: p.slots.filter(s => s.is_processing).length,
-      capacity: int(p.props?.total_slots), tpot: si.decodeSpeed > 0 ? 1000 / si.decodeSpeed : NaN, rtt: S.conn.rtt });
-  }
+  const row = met ? derive(p, met, t, si) : si ? slotRow(p, si, t) : null;
+  if (row) { row.rtt = S.conn.rtt; p.series.push(t, row); }
+}
+/**
+ * A reading from the slots alone, for a server with metrics turned off: what derive() takes from them. A prompt that
+ * can't be timed yet is blank and flagged, and filled in once it is, as with metrics (no counters to end on, though).
+ */
+function slotRow(p, si, t) {
+  if (si.decodeSpeed > 0) p.decodeSpeed = si.decodeSpeed;
+  if (si.prefillRate > 0) p.prefillSpeed = si.prefillRate;
+  const prefill = si.prefillRate > 0 ? si.prefillRate : si.prefillUnknown ? NaN : 0;
+  fillPromptBlanks(p, prefill, t, false);
+  return { gen: si.genRate, prefill, pfUnknown: prefill === prefill ? NaN : 1, busy: p.slots.filter(s => s.is_processing).length,
+    capacity: int(p.props?.total_slots), tpot: si.decodeSpeed > 0 ? 1000 / si.decodeSpeed : NaN };
 }
 
 async function tick() {
@@ -1921,7 +1954,7 @@ async function tick() {
       if (c.state === "up") for (const p of Object.values(S.per)) newInstance(p, "the server is loading it again", now);
       c.state = "loading"; return;
     }
-    if (!S.mode) {
+    if (c.state !== "up") { // connecting, or back after an outage or a reload: read the mode and build (again)
       const r = await detectMode(gen);
       if (gen !== S.gen) return;
       if (!r.ok) {
@@ -1937,27 +1970,32 @@ async function tick() {
     reconnected(); c.state = "up"; c.authFailed = false;
     if (ms.ok && Array.isArray(ms.data?.data)) {
       updateModels(ms.data.data);
-      if (S.busyAct?.doneAt && askedAt >= S.busyAct.doneAt) S.busyAct = null; // this list already shows the load or unload
+      if (actionShown(askedAt)) S.busyAct = null;
     }
     else if (ms.ok) logEvent("warning", "The server's /models reply isn't a model list. Is this a llama.cpp server?");
+    else logEvent("warning", `Couldn't read the server's model list (${ms.error}). Showing the last one.`);
     // Every loaded model, whichever one is on screen. Sleeping, loading and unloaded models are left alone: nothing
     // to read, and a read must never wake or load a model. A model whose last poll is still waiting is skipped, never
     // asked twice. The tick waits for the others only up to a deadline, so one hung instance can't stall everyone
     // else's history; its poll finishes (or times out) on its own.
-    const live = S.models.filter(x => modelStatus(x) === "loaded");
-    const polls = live.filter(x => !per(x.id).inflight).map(x => {
-      const p = per(x.id); p.inflight = true; p.inflightSince = Date.now();
-      return pollModel(x, gen).catch(e => {
+    const live = S.models.filter(x => modelStatus(x) === "loaded").map(x => [x, per(x.id)]), polls = [];
+    for (const [x, p] of live) {
+      if (p.inflight) continue;
+      p.inflight = true; p.inflightSince = Date.now();
+      polls.push(pollModel(x, gen).catch(e => {
         console.error("Llamascope: poll failed for", x.id, e);
         logEvent("warning", `${shortName(x.id)}: a poll failed (${e.message}). Retrying.`);
-      }).finally(() => { p.inflight = false; });
-    });
+      }).finally(() => { p.inflight = false; }));
+    }
     let deadline;
     await Promise.race([Promise.all(polls), new Promise(r => { deadline = later(r, cfg.interval); })]);
     cancel(deadline);
     if (gen !== S.gen) return;
-    for (const x of live) if (S.per[x.id].inflight && Date.now() - S.per[x.id].inflightSince > 5000)
+    // at most once a minute per model, however many are slow at once
+    for (const [x, p] of live) if (p.inflight && Date.now() - p.inflightSince > 5000 && Date.now() - p.slowAt > 60000) {
+      p.slowAt = Date.now();
       logEvent("warning", `${shortName(x.id)} is slow to answer; the other models are still read on time.`);
+    }
   } catch (e) {
     console.error("Llamascope: poll failed", e);
     logEvent("warning", `A poll failed: ${e.message}. Retrying.`);
@@ -2081,9 +2119,21 @@ function exportCsv(all = false) {
 }
 
 /**
- * Load or unload the model on screen. The button says "Loading…" / "Unloading…" from the click until a /models
- * reply asked for after the server answered shows the new status (see tick), and ignores clicks meanwhile.
+ * Load or unload the model on screen. The button says "Loading…" / "Unloading…" from the click until the result
+ * shows (actionShown), and ignores clicks meanwhile.
  */
+const UNLOAD_WAIT_MS = 30000;
+/**
+ * Whether a /models reply asked for at askedAt shows the result of the Load or Unload under way. Load: any reply asked
+ * for after the server answered (the router marks the model "loading" before it answers). Unload: the model no longer
+ * runs. llama.cpp keeps an unloading model "loaded" until its process exits, which can take seconds for a large one;
+ * until then the button would offer Unload again. A server that never shows it is given UNLOAD_WAIT_MS.
+ */
+function actionShown(askedAt) {
+  const b = S.busyAct;
+  if (!b?.doneAt || askedAt < b.doneAt) return false;
+  return b.act === "load" || !isRunning(modelById(b.id)) || Date.now() - b.doneAt > UNLOAD_WAIT_MS;
+}
 async function modelAction(act) {
   const id = S.selected; if (!id || S.busyAct) return;
   if (act === "unload" && !confirm(`Unload ${shortName(id)}? Requests in progress on it will fail.`)) return;
@@ -2101,7 +2151,7 @@ new TimeChart($("ch-prefill"), { series: [{ key: "prefill", label: "Prompt", col
   rise: true, why: "pfUnknown", whyTip: k => k === 2 ? "prompt too short to time" : "reading a prompt, timing it" }], fmt: v => fmtNum(v) + " tok/s",
   tipExtra: (s, i) => (s.v.pfUnknown[i] === 3 ? [["Timed once enough of the prompt was read", ""]] : []) });
 new TimeChart($("ch-conc"), { series: [{ key: "busy", label: "Busy slots", color: "--s-busy", step: true }, { key: "deferred", label: "Waiting", color: "--s-deferred", step: true }],
-  fmt: v => fmtNum(v, 0), fmtAvg: v => fmtNum(v, 1), minMax: 2, refs: p => [{ value: int(p?.props?.total_slots), label: `${int(p?.props?.total_slots)} slots` }] });
+  fmt: v => fmtNum(v, 0), fmtAvg: v => fmtNum(v, 1), minMax: 2, whole: true, refs: p => [{ value: int(p?.props?.total_slots), label: `${int(p?.props?.total_slots)} slots` }] });
 // Speculative decoding: tokens per verification step over time, under the most possible for the same
 // requests (1 + drafted per step, its own line because mixed methods change it), against "nothing accepted"
 // (1: not break-even, since checking drafts costs time) and a guide (2), left out when the most possible is 2 or less.
