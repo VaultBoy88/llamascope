@@ -9,6 +9,10 @@ One HTML file. No install, no dependencies, nothing sent anywhere except your se
 
 ![Llamascope dashboard](docs/screenshot.png)
 
+| Dark theme | Light theme |
+|---|---|
+| ![Llamascope, dark theme](docs/dark.png) | ![Llamascope, light theme](docs/light.png) |
+
 - Every model on the router, with load state, in a side rail. Every loaded model
   is recorded all the time (up to 24 h while the page is open), so switching shows
   its full history at once. The first loaded model is shown first.
