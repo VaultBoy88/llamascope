@@ -156,11 +156,11 @@ async def main():
         kept = await pg.evaluate("S.per[S.selected] ? S.per[S.selected].series.t.length : 0")
         check("Enter connects; edits show 'Press Enter to connect'; Escape restores; Enter on the same server keeps history",
               no_btn and pend == ("Press Enter to connect", "pending") and restored == base and kept >= rows > 0, f"{no_btn} {pend} {restored} {rows}->{kept}")
-        # the status pill fits its text exactly, with the content centered
+        # the connection status fits its text exactly, with the content centered
         fit = await pg.evaluate("""() => { const el = document.getElementById("conn"), r = el.getBoundingClientRect();
             const kids = [...el.children].map(k => k.getBoundingClientRect()), a = Math.min(...kids.map(k => k.left)), z = Math.max(...kids.map(k => k.right));
             return { overflow: el.scrollWidth > el.clientWidth + 0.5, left: +(a - r.left).toFixed(1), right: +(r.right - z).toFixed(1) }; }""")
-        check("status pill fits its text and keeps it centered", not fit["overflow"] and abs(fit["left"] - fit["right"]) <= 1, str(fit))
+        check("connection status fits its text and keeps it centered", not fit["overflow"] and abs(fit["left"] - fit["right"]) <= 1, str(fit))
 
         # A part of the page that throws is reported once and never stops polling or the other parts
         res = await pg.evaluate("""async () => { const orig = renderSlots; renderSlots = () => { throw new Error("boom"); };
@@ -194,6 +194,11 @@ async def main():
             const ref = document.querySelector('[data-act="unload"]') || btns.find(b => b.classList.contains("btn"));
             return btns.filter(b => !b.classList.contains("btn") || key(b) !== key(ref)).map(b => b.id || b.textContent.trim() || b.className); }""")
         check("every button uses the Unload button's style", odd_btns == [], str(odd_btns))
+        # the connection status was a smaller pill (28 px, round ends) among the top bar's 32 px, 6 px-corner controls
+        boxes = await pg.evaluate("""() => { const key = el => { const c = getComputedStyle(el); return [c.backgroundColor, c.borderTopColor, c.borderTopWidth, c.borderRadius, c.height].join("|"); };
+            const ref = key(document.getElementById("settingsBtn"));
+            return ["conn", "intervalSel", "windowSel", "pauseBtn"].filter(id => key(document.getElementById(id)) !== ref); }""")
+        check("the connection status has the same box as the top bar's buttons and fields", boxes == [], str(boxes))
 
         # Enter in Settings saves; Escape discards
         await pg.click("#settingsBtn"); await pg.fill("#tpotWarn", "77"); await pg.press("#tpotWarn", "Enter"); await pg.wait_for_timeout(300)

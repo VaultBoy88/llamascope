@@ -126,11 +126,12 @@ select.field { padding-right: 6px; }
 .server-form .field { flex: 1; font-family: var(--font-code); font-size: 13px; }
 .spacer { flex: 1; }
 .conn {
-  /* width follows the text; flex: none so the top bar never squeezes it; contents centered */
-  flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 28px; padding: 0 12px;
+  /* the box of the top bar's controls (.btn, .field): 32 px tall, 6 px corners, neutral fill, hairline border.
+     Width follows the text; flex: none so the top bar never squeezes it; contents centered */
+  flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 32px; padding: 0 12px;
   font-variant-numeric: tabular-nums;
-  border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--text-2);
-  font-size: 12.5px; white-space: nowrap;
+  border-radius: var(--r-sm); background: var(--panel-2); border: 1px solid var(--line); color: var(--text-2);
+  white-space: nowrap;
 }
 .conn .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
 .conn[data-state="up"] .dot { background: var(--good); box-shadow: 0 0 0 3px color-mix(in oklab, var(--good) 22%, transparent); }
@@ -565,7 +566,7 @@ dialog .actions { display: flex; flex-direction: row-reverse; justify-content: f
 <script>
 "use strict";
 /* ═════════════════════════ §1 config & persistence ═════════════════════════ */
-const VERSION = "2.0.1";
+const VERSION = "2.0.2";
 const RETENTION_SEC = 24 * 3600;     // history kept in memory per model, whatever the visible window
 const CACHE_WINDOW_SEC = 120;         // window for the live prompt-cache reuse tile
 const PROPS_REFRESH_MS = 30000;

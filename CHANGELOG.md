@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.2 — 2026-12-19
+- The connection status in the top bar ("Connected · 3 ms") has the same box as the controls next to it: 32 px
+  tall with 6 px corners and text at the same size, instead of a smaller pill (28 px, round ends, 12.5 px text).
+  A new check in `tests/regressions.py` keeps it in line with the top bar's buttons and fields.
+
 ## 2.0.1 — 2026-12-14
 Full code review of 2.0.0 before release: bug fixes, cleanup and two speedups. What is collected and how each number is
 computed are unchanged, apart from the fixes below.

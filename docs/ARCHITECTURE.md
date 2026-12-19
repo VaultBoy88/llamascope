@@ -88,7 +88,7 @@ intervals if longer) give no rate: the next reading becomes the new baseline.
 
 If `/props` has no `role: "router"`, the dashboard runs in single mode: no
 `?model=` parameter, `/v1/models` gives one entry, status is assumed loaded. While a
-single-model server loads its model, `/health` answers 503: the status pill says
+single-model server loads its model, `/health` answers 503: the connection status says
 "Server is loading its model…", not "Unreachable" (nor "Connected" with empty charts, when it
 reloads after the dashboard connected). A server that was answering and starts loading again is
 a new process, so every model's readings start over (`newInstance()`).
@@ -97,7 +97,8 @@ a new process, so every model's readings start over (`newInstance()`).
 
 - **One button style, everywhere:** `.btn`, the style of the Unload button: neutral fill
   (`--panel-2`), 1 px `--line` border, 6 px corners, 32 px tall; the border brightens on
-  hover; pressed, the fill shifts to `--line` and the button sinks 1 px. Icon-only buttons add
+  hover; pressed, the fill shifts to `--line` and the button sinks 1 px. Fields (`.field`) and the
+  connection status in the top bar use the same box (fill, border, corners, height). Icon-only buttons add
   `.icon` (square), nothing else. Don't add filled-accent, borderless or other button
   variants, including for primary actions.
 - **A click is always answered at once.** An action that waits on the server says so on its own
