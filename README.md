@@ -4,8 +4,7 @@ A live monitoring dashboard for [llama.cpp](https://github.com/ggml-org/llama.cp
 servers, built for **router mode** (many models behind one `llama-server`).
 One HTML file. No install, no dependencies, nothing sent anywhere except your server.
 
-> **Disclosure:** Llamascope was built with the assistance of a local AI model
-> (running on the author's own hardware, not a cloud service). The dashboard
+> **Disclosure:** Llamascope was built with the assistance of AI. The dashboard
 > itself sends nothing anywhere except the llama.cpp server you point it at.
 
 ![Llamascope dashboard](docs/screenshot.png)
