@@ -1,0 +1,2272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Llamascope · llama.cpp monitor</title>
+<meta name="description" content="Single-file live monitoring dashboard for llama.cpp servers in router mode.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23338ced'/%3E%3Cpath d='M5 19h5l3-9 4 14 3-9h7' fill='none' stroke='white' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<!--
+  Llamascope — llama.cpp router monitoring dashboard
+  Single self-contained file. No build step, no dependencies, no network calls
+  except to the llama.cpp server you point it at.
+
+  Source layout (search for "§"):
+    §1 config & persistence     §5 metrics engine (derived signals)
+    §2 server API client        §6 charts (canvas time series)
+    §3 prometheus parser        §7 rendering
+    §4 ring buffer              §8 polling loop & wiring
+  See docs/ARCHITECTURE.md and docs/METRICS.md.
+-->
+<style>
+/* ───────────────────────── tokens ───────────────────────── */
+:root {
+  color-scheme: dark;
+  --bg: #12151c;
+  --panel: #181c25;
+  --panel-2: #1e2330;
+  --line: #2a3142;
+  --line-soft: #222836;
+  --text: #e8eaf0;
+  --text-2: #a0a8b9;
+  --text-3: #6f788b;
+  --accent: #8fa8ff;
+
+  /* series (validated categorical slots, dark steps) */
+  --s-gen: #338ced;
+  --s-prefill: #e76624;
+  --s-busy: #00a888;
+  --s-deferred: #9887ef;
+  --s-tpot: #e24d8b;
+  --s-cache: #6f788b;
+  --m-weights: #9887ef;
+  --m-context: #00a888;
+  --m-compute: #d28e05;
+
+  /* status (reserved, always paired with icon + label) */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+
+  --r-lg: 14px;
+  --r-md: 10px;
+  --r-sm: 6px;
+  --font: "Inter var", "Inter", "Segoe UI Variable Text", "SF Pro Text", -apple-system, system-ui, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Inter Display", "Segoe UI Variable Display", "SF Pro Display", -apple-system, system-ui, sans-serif;
+  --font-code: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: light) {
+  :root:where(:not([data-theme="dark"])) {
+    color-scheme: light;
+    --bg: #eef0f4; --panel: #ffffff; --panel-2: #f6f7fa; --line: #dde1e9; --line-soft: #eceef3;
+    --text: #191c23; --text-2: #545c6d; --text-3: #8a91a0; --accent: #3557d6;
+    --s-gen: #257de0; --s-prefill: #f47230; --s-busy: #00b894; --s-deferred: #6a4ce2; --s-tpot: #ee7fac;
+    --s-cache: #8a91a0; --m-weights: #6a4ce2; --m-context: #00b894; --m-compute: #f2a600;
+  }
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eef0f4; --panel: #ffffff; --panel-2: #f6f7fa; --line: #dde1e9; --line-soft: #eceef3;
+  --text: #191c23; --text-2: #545c6d; --text-3: #8a91a0; --accent: #3557d6;
+  --s-gen: #257de0; --s-prefill: #f47230; --s-busy: #00b894; --s-deferred: #6a4ce2; --s-tpot: #ee7fac;
+  --s-cache: #8a91a0; --m-weights: #6a4ce2; --m-context: #00b894; --m-compute: #f2a600;
+}
+
+/* ───────────────────────── base ───────────────────────── */
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.45 var(--font); font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.num { font-variant-numeric: tabular-nums; }
+.muted { color: var(--text-2); }
+.faint { color: var(--text-3); }
+code { font-family: var(--font-code); font-size: 12px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+.btn {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+  border: 1px solid var(--line); background: var(--panel-2); border-radius: var(--r-sm);
+  cursor: pointer; white-space: nowrap; transition: background-color .08s, border-color .08s, transform .08s;
+}
+.btn:hover { border-color: var(--text-3); }
+/* pressed: the fill shifts (darker in light, lighter in dark) and the button sinks a pixel, so a click is seen and felt */
+.btn:active:not(:disabled, [aria-busy="true"]) { background: var(--line); border-color: var(--text-3); transform: translateY(1px); }
+.btn:disabled { opacity: .4; cursor: default; }
+/* an action under way: the label says so ("Loading…"), clicks are ignored, and it stays readable and focusable */
+.btn[aria-busy="true"] { cursor: progress; color: var(--text-2); }
+.btn:is(:disabled, [aria-busy="true"]):hover { border-color: var(--line); }
+/* One button style everywhere (the Unload button's): neutral fill, hairline border, 6 px corners.
+   No filled-accent or borderless variants; .icon only makes it square. See docs/ARCHITECTURE.md. */
+.btn.icon { width: 32px; padding: 0; justify-content: center; }
+.btn svg { width: 16px; height: 16px; }
+#pauseBtn[aria-pressed="true"] .i-pause, #pauseBtn:not([aria-pressed="true"]) .i-play { display: none; }
+.field {
+  height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--panel-2); min-width: 0;
+}
+.field:focus { border-color: var(--accent); outline: none; }
+select.field { padding-right: 6px; }
+
+/* ───────────────────────── layout ───────────────────────── */
+.app { display: grid; grid-template-rows: auto 1fr; min-height: 100vh; }
+.topbar {
+  position: sticky; top: 0; z-index: 20;
+  display: flex; align-items: center; gap: 10px; padding: 10px 18px;
+  background: color-mix(in oklab, var(--bg) 86%, transparent);
+  backdrop-filter: blur(12px); border-bottom: 1px solid var(--line-soft);
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: -0.01em; margin-right: 8px; }
+.brand svg { width: 24px; height: 24px; }
+.server-form { display: flex; gap: 6px; flex: 1 1 420px; max-width: 560px; }
+.server-form .field { flex: 1; font-family: var(--font-code); font-size: 13px; }
+.spacer { flex: 1; }
+.conn {
+  /* width follows the text; flex: none so the top bar never squeezes it; contents centered */
+  flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 28px; padding: 0 12px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--text-2);
+  font-size: 12.5px; white-space: nowrap;
+}
+.conn .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
+.conn[data-state="up"] .dot { background: var(--good); box-shadow: 0 0 0 3px color-mix(in oklab, var(--good) 22%, transparent); }
+.conn[data-state="down"] .dot { background: var(--critical); }
+.conn[data-state="slow"] .dot { background: var(--warning); box-shadow: 0 0 0 3px color-mix(in oklab, var(--warning) 22%, transparent); }
+.conn[data-state="pending"] { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 45%, var(--line)); }
+.conn[data-state="pending"] .dot { background: transparent; border: 1.5px solid var(--accent); }
+.ctl { display: flex; align-items: center; gap: 6px; }
+.ctl label { font-size: 12px; color: var(--text-3); }
+
+.body { display: grid; grid-template-columns: var(--rail-w, 340px) minmax(0, 1fr); min-height: 0; }
+.rail {
+  position: sticky; top: var(--topbar-h, 53px); align-self: start; height: calc(100vh - var(--topbar-h, 53px));
+  display: flex; flex-direction: column; border-right: 1px solid var(--line-soft); padding: 16px 12px 12px;
+  overflow: hidden;
+}
+/* drag handle on the sidebar's right edge */
+.rail-resizer { position: absolute; top: 0; right: 0; width: 8px; height: 100%; cursor: col-resize; z-index: 3; touch-action: none; }
+.rail-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; right: 0; width: 2px; background: transparent; transition: background .12s; }
+.rail-resizer:hover::after, .rail-resizer:focus-visible::after, body.resizing .rail-resizer::after { background: var(--accent); }
+.rail-resizer:focus-visible { outline: none; }
+body.resizing { cursor: col-resize; user-select: none; }
+body.resizing .chart-wrap canvas { cursor: col-resize; }
+.rail-head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 6px 10px; }
+.rail-head h2 { margin: 0; font-size: 13px; font-weight: 600; }
+.rail-head .cap { font-size: 12px; color: var(--text-3); }
+.rail .filter { margin: 0 2px 10px; }
+.model-list { list-style: none; margin: 0; padding: 0 2px; overflow-y: auto; flex: 1; }
+.model-item {
+  width: 100%; display: grid; grid-template-columns: 14px 1fr auto; gap: 2px 10px; align-items: start;
+  text-align: left; padding: 9px 10px; border: 1px solid transparent; border-radius: var(--r-md);
+  background: transparent; cursor: pointer; margin-bottom: 2px;
+}
+.model-item:hover { background: var(--panel); }
+.model-item:active { background: var(--line-soft); }
+.model-item[aria-current="true"] { background: var(--panel); border-color: var(--line); }
+.model-item .mname { font-weight: 560; overflow-wrap: anywhere; line-height: 1.35; } /* wraps at - _ . / so the distinguishing tail stays visible */
+/* A loaded model's row never changes size while it works: its state next to the name has a slot as
+   wide as the longest state, so Generating / Reading prompt / Idle never re-wrap the name, and the
+   line under the name never wraps (it ends in "…", with the full text on hover). Only loaded models
+   have the slot; every other row gives the name the full width. */
+.model-item .mstate { grid-column: 3; grid-row: 1; display: grid; justify-items: end; font-size: 12px; line-height: calc(14px * 1.35);
+  color: var(--text-2); white-space: nowrap; }
+.model-item .mstate > span, .model-item .mstate::before { grid-area: 1 / 1; }
+/* the slot is as wide as the longest state, in whatever font the reader has */
+.model-item .mstate::before { content: "Reading prompt"; visibility: hidden; height: 0; overflow: hidden; }
+.model-item:not([data-s="loaded"]) { grid-template-columns: 14px 1fr; }
+.model-item:not([data-s="loaded"]) .mstate { display: none; }
+.model-item .mstate[data-a="idle"] { color: var(--text-3); }
+.model-item .msub { grid-column: 2 / -1; grid-row: 2; font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  min-width: 0; font-variant-numeric: tabular-nums; }
+.model-item .msub b { font-weight: 600; color: var(--text-2); }
+.model-item .msub .sep { margin: 0 6px; opacity: .7; }
+.menu { position: fixed; inset: auto; margin: 0; padding: 6px; border: 1px solid var(--line); border-radius: var(--r-md);
+  background: var(--panel); color: var(--text); box-shadow: 0 8px 24px rgb(0 0 0 / .14); display: none; flex-direction: column; gap: 4px; min-width: 180px; }
+.menu:popover-open { display: flex; }
+.menu .btn { justify-content: flex-start; width: 100%; }
+.menu .hint { font-size: 12px; color: var(--text-3); padding: 2px 4px 4px; }
+.sdot { width: 10px; height: 10px; margin-top: 5px; border-radius: 50%; border: 2px solid var(--text-3); }
+.sdot[data-s="loaded"] { background: var(--good); border-color: var(--good); }
+.sdot[data-s="loading"], .sdot[data-s="downloading"] { border-color: var(--warning); border-top-color: transparent; animation: spin 1s linear infinite; }
+.sdot[data-s="sleeping"] { border-color: var(--text-2); background: linear-gradient(90deg, var(--text-2) 50%, transparent 50%); }
+.sdot[data-s="failed"] { background: var(--critical); border-color: var(--critical); border-radius: 2px; transform: rotate(45deg) scale(.85); }
+@keyframes spin { to { transform: rotate(360deg); } }
+.rail-foot { padding: 10px 6px 0; border-top: 1px solid var(--line-soft); font-size: 12px; color: var(--text-3); }
+
+main { padding: 22px 26px 40px; min-width: 0; display: flex; flex-direction: column; gap: 18px; }
+
+/* hero */
+.hero { display: flex; align-items: flex-end; gap: 18px; flex-wrap: wrap; }
+.hero-text { min-width: 0; flex: 1; }
+.hero .org { font-size: 13px; color: var(--text-3); }
+.hero h1 {
+  margin: 2px 0 8px; font: 650 30px/1.15 var(--font-display); letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+.hero h1 .quant { color: var(--text-3); font-weight: 500; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px; border-radius: 999px;
+  background: var(--panel); border: 1px solid var(--line-soft); font-size: 12px; color: var(--text-2);
+}
+.chip b { color: var(--text); font-weight: 560; }
+.chip .sdot { width: 8px; height: 8px; margin: 0; }
+.hero-actions { display: flex; gap: 8px; }
+
+/* notices */
+.notices { display: flex; flex-direction: column; gap: 8px; }
+.notice {
+  display: grid; grid-template-columns: 20px 1fr; gap: 10px; align-items: start;
+  padding: 12px 14px; border-radius: var(--r-md); background: var(--panel); border: 1px solid var(--line);
+}
+.notice svg { width: 18px; height: 18px; margin-top: 1px; }
+.notice[data-level="critical"] { border-color: color-mix(in oklab, var(--critical) 55%, var(--line)); }
+.notice[data-level="warning"] { border-color: color-mix(in oklab, var(--warning) 45%, var(--line)); }
+.notice h3 { margin: 0 0 2px; font-size: 13.5px; }
+.notice p { margin: 0; color: var(--text-2); font-size: 13px; }
+.notice code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+
+/* KPI strip */
+.kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px; background: var(--line-soft); border: 1px solid var(--line-soft); border-radius: var(--r-lg); overflow: hidden; }
+.kpi { background: var(--panel); padding: 14px 16px 15px; min-width: 0; }
+.kpi .k-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 20px; }
+.kpi .k-label { font-size: 12.5px; color: var(--text-2); }
+.kpi .k-value { margin-top: 6px; font: 500 30px/1.05 var(--font-display); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.kpi .k-unit { font-size: 13px; color: var(--text-3); margin-left: 4px; letter-spacing: 0; font-family: var(--font); }
+.kpi .k-sub { margin-top: 6px; font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi .k-sub b { color: var(--text-2); font-weight: 500; }
+.status { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
+.status svg { width: 13px; height: 13px; }
+.status[data-l="good"] svg { color: var(--good); }
+.status[data-l="warning"] svg { color: var(--warning); }
+.status[data-l="critical"] svg { color: var(--critical); }
+
+/* panels */
+.panel { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--r-lg); min-width: 0; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 16px 0; }
+.panel-head h2 { margin: 0; font-size: 13.5px; font-weight: 600; }
+.panel-head .hint { font-size: 12px; color: var(--text-3); }
+.legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-2); flex-wrap: wrap; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+.legend i.dash { height: 0; border-top: 2px dashed var(--text-3); width: 12px; }
+.legend i.cached { height: 8px; background: repeating-linear-gradient(135deg, var(--s-cache) 0 2px, transparent 2px 4px); }
+.legend b { font-weight: 560; color: var(--text); font-variant-numeric: tabular-nums; }
+
+.zoombar { display: flex; align-items: center; gap: 12px; margin-bottom: -6px; min-height: 32px; }
+.zoom-range { font-size: 13px; font-weight: 560; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.zoom-range .faint { font-weight: 400; }
+.zoom-hint { font-size: 12px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zoom-btns { display: flex; gap: 6px; }
+.zoombar[data-live="true"] #zoomLive { visibility: hidden; }
+.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.chart-wrap { position: relative; height: 190px; margin: 8px 8px 8px 4px; }
+.chart-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: pan-y; }
+/* speculative decoding: a full-width row under the throughput charts, for models that use it (the other charts keep
+   their places). Wide: the chart, its figures and the two acceptance views in one line; narrower, the acceptance
+   views move under the chart. */
+#specPanel { grid-column: 1 / -1; }
+.spec-body { display: flex; flex-wrap: wrap; align-items: flex-start; column-gap: 28px; padding-right: 16px; }
+.spec-body > .chart-wrap { flex: 3 1 540px; min-width: 0; }
+.spec-pos { display: contents; } /* its two parts are laid out in .spec-body's row */
+.spec-head { flex: 1 1 220px; min-width: 0; margin: 10px 0 8px; font-size: 12px; color: var(--text-3); }
+.spec-dist { flex: 2.5 1 520px; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 28px; margin: 10px 0 14px 16px; font-size: 12px; color: var(--text-3); }
+.spec-pos h3 { margin: 0 0 8px; font-size: 12px; font-weight: 560; color: var(--text-2); }
+.spec-pos .head { font-size: 13px; color: var(--text-2); }
+.spec-pos .head b { font-size: 26px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; line-height: 1.15; margin-right: 2px; }
+.spec-pos .acc { margin-top: 6px; }
+.spec-pos .acc b { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.spec-pos ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.spec-pos li, .spec-pos .pos-cols { display: grid; grid-template-columns: 2.4em minmax(0, 1fr) 3.2em 4.2em; align-items: center; gap: 8px; }
+.spec-pos .pos-cols { margin: -4px 0 4px; font-size: 11px; }
+.spec-pos .pos-cols span, .spec-pos li .cond { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.spec-pos .bar { height: 8px; border-radius: 4px; background: var(--line-soft); overflow: hidden; }
+.spec-pos .bar i { display: block; height: 100%; border-radius: 4px; background: var(--s-busy); }
+.spec-pos li b { font-weight: 560; color: var(--text); text-align: right; font-variant-numeric: tabular-nums; }
+.spec-pos .hist { display: flex; align-items: flex-end; gap: 6px; height: 112px; }
+.spec-pos .hist > div { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 3px; }
+.spec-pos .hist b { font-size: 11px; font-weight: 560; color: var(--text); font-variant-numeric: tabular-nums; }
+.spec-pos .hist i { display: block; width: 100%; max-width: 28px; min-height: 1px; border-radius: 4px 4px 0 0; background: var(--s-busy); }
+.spec-pos .hist span { font-size: 11px; font-variant-numeric: tabular-nums; }
+.spec-pos .note { margin-top: 8px; }
+.tooltip {
+  position: absolute; pointer-events: none; z-index: 5; min-width: 140px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-sm);
+  padding: 8px 10px; font-size: 12px; box-shadow: 0 8px 24px rgb(0 0 0 / .22); display: none;
+}
+.tooltip .tt-time { color: var(--text-3); margin-bottom: 4px; }
+.tooltip .tt-row { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.tooltip .tt-row span { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+.tooltip .tt-row i { width: 8px; height: 8px; border-radius: 50%; }
+.tooltip .tt-row b { font-weight: 560; font-variant-numeric: tabular-nums; }
+.tooltip .tt-sub { color: var(--text-3); padding-left: 14px; font-variant-numeric: tabular-nums; }
+.tooltip .tt-sub span { color: var(--text-3); }
+
+/* slots — the signature element */
+.slots { padding: 6px 16px 14px; }
+.lane {
+  display: grid; grid-template-columns: 54px 116px minmax(120px, 1fr) 128px 92px 76px; gap: 14px;
+  align-items: center; padding: 9px 0; border-bottom: 1px solid var(--line-soft); font-size: 12.5px;
+}
+.lane:last-child { border-bottom: 0; }
+.lane.head { color: var(--text-3); font-size: 11.5px; padding: 8px 0 6px; }
+.lane .sid { color: var(--text-2); font-variant-numeric: tabular-nums; }
+.lane .state { display: inline-flex; align-items: center; gap: 7px; color: var(--text-2); }
+.lane .state i { width: 8px; height: 8px; border-radius: 50%; background: var(--line); }
+.lane[data-phase="prefill"] .state i { background: var(--s-prefill); }
+.lane[data-phase="gen"] .state i { background: var(--s-gen); box-shadow: 0 0 0 0 color-mix(in oklab, var(--s-gen) 60%, transparent); animation: pulse 1.6s ease-out infinite; }
+.lane[data-phase="prefill"] .state, .lane[data-phase="gen"] .state { color: var(--text); }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--s-gen) 55%, transparent); } 100% { box-shadow: 0 0 0 7px transparent; } }
+.track { position: relative; height: 12px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--line-soft); overflow: hidden; }
+.track .seg { position: absolute; top: 0; bottom: 0; }
+.seg.cached { background: repeating-linear-gradient(135deg, var(--s-cache) 0 2px, transparent 2px 5px); opacity: .7; }
+.seg.proc { background: var(--s-prefill); }
+.seg.gen { background: var(--s-gen); }
+.seg.budget { background: transparent; border: 1px dashed var(--text-3); border-left: 0; border-radius: 0 6px 6px 0; opacity: .7; }
+.lane[data-phase="idle"] .seg { opacity: .35; }
+.lane .r { text-align: right; font-variant-numeric: tabular-nums; color: var(--text-2); white-space: nowrap; }
+.lane .r b { color: var(--text); font-weight: 560; }
+.slots-note { padding: 8px 16px 14px; font-size: 12px; color: var(--text-3); border-top: 1px solid var(--line-soft); }
+
+/* lower grid */
+.lower { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 14px; }
+.dl { display: grid; grid-template-columns: 150px 1fr; gap: 7px 16px; padding: 12px 16px 6px; margin: 0; font-size: 13px; }
+.dl dt { color: var(--text-3); }
+.dl dd { margin: 0; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.subhead { padding: 14px 16px 2px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
+.mem { padding: 6px 16px 4px; }
+.mem-legend { padding: 2px 16px 4px; }
+.mem-row { display: grid; grid-template-columns: 70px 1fr 140px; gap: 12px; align-items: center; padding: 5px 0; font-size: 12.5px; }
+.mem-row > :last-child { text-align: right; }
+.mem-bar { display: flex; gap: 2px; height: 10px; border-radius: 5px; background: var(--panel-2); overflow: hidden; }
+.mem-bar span { height: 100%; }
+.mem-bar span:first-child { border-radius: 5px 0 0 5px; }
+.args { padding: 6px 16px 16px; display: flex; flex-wrap: wrap; gap: 4px; }
+.args code { background: var(--panel-2); border: 1px solid var(--line-soft); padding: 2px 6px; border-radius: 4px; color: var(--text-2); }
+.events { list-style: none; margin: 0; padding: 8px 6px 10px; max-height: 360px; overflow-y: auto; }
+.events li { display: grid; grid-template-columns: 78px 16px 1fr; gap: 8px; padding: 6px 10px; font-size: 12.5px; border-radius: 6px; }
+.events li:hover { background: var(--panel-2); }
+.events li.empty { display: block; }
+.events li.empty:hover { background: none; }
+.events time { color: var(--text-3); font-variant-numeric: tabular-nums; }
+.events svg { width: 14px; height: 14px; margin-top: 2px; }
+.events [data-l="good"] svg { color: var(--good); }
+.events [data-l="warning"] svg { color: var(--warning); }
+.events [data-l="critical"] svg { color: var(--critical); }
+.events [data-l="info"] svg { color: var(--text-3); }
+.empty { padding: 28px 16px; text-align: center; color: var(--text-3); font-size: 13px; }
+
+/* settings dialog */
+dialog {
+  border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--panel); color: var(--text);
+  width: min(520px, 92vw); padding: 0; box-shadow: 0 30px 80px rgb(0 0 0 / .4);
+}
+dialog::backdrop { background: rgb(5 8 14 / .55); backdrop-filter: blur(2px); }
+dialog form { padding: 20px 22px 18px; display: flex; flex-direction: column; gap: 14px; }
+dialog h2 { margin: 0; font-size: 16px; }
+dialog fieldset { border: 0; padding: 0; margin: 0; display: grid; grid-template-columns: 1fr 120px; gap: 10px 14px; align-items: center; }
+dialog legend { font-size: 12.5px; font-weight: 600; color: var(--text-2); margin-bottom: 8px; }
+dialog .row-full { grid-column: 1 / -1; display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--text-2); }
+dialog code { white-space: nowrap; }
+dialog .help { font-size: 12px; color: var(--text-3); grid-column: 1 / -1; margin-top: -4px; }
+dialog .actions { display: flex; flex-direction: row-reverse; justify-content: flex-start; gap: 8px; } /* Save is first in the DOM so Enter saves */
+
+@media (max-width: 1380px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 1100px) {
+  .body { grid-template-columns: 1fr; }
+  .rail { position: static; height: auto; max-height: 300px; border-right: 0; border-bottom: 1px solid var(--line-soft); }
+  .rail-resizer { display: none; }
+  .charts, .lower { grid-template-columns: 1fr; }
+  .lane { grid-template-columns: 44px 100px 1fr 110px 80px; }
+  .lane .task { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+@media (forced-colors: active) { .seg, .mem-bar span, .sdot { forced-color-adjust: none; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="var(--s-gen)"/><path d="M5 19h5l3-9 4 14 3-9h7" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Llamascope
+    </div>
+    <form class="server-form" id="serverForm" autocomplete="on">
+      <label class="sr-only" for="serverInput">llama.cpp server URL</label>
+      <input class="field" id="serverInput" name="server" list="savedServers" placeholder="Server URL, then press Enter" spellcheck="false"
+             enterkeyhint="go" aria-describedby="serverHint">
+      <span class="sr-only" id="serverHint">Press Enter to connect. Escape restores the current server.</span>
+      <datalist id="savedServers"></datalist>
+    </form>
+    <span class="conn" id="conn" data-state="idle" role="status" aria-live="polite"><span class="dot"></span><span><span id="connText">Not connected</span><span id="connRtt" aria-hidden="true"></span></span></span>
+    <div class="spacer"></div>
+    <div class="ctl">
+      <label for="intervalSel">Refresh</label>
+      <select class="field" id="intervalSel">
+        <option value="1000">1s</option><option value="2000" selected>2s</option>
+        <option value="5000">5s</option><option value="10000">10s</option><option value="30000">30s</option>
+      </select>
+    </div>
+    <div class="ctl">
+      <label for="windowSel">Window</label>
+      <select class="field" id="windowSel">
+        <option value="60">1 min</option><option value="300">5 min</option><option value="900" selected>15 min</option>
+        <option value="1800">30 min</option><option value="3600">1 hour</option>
+        <option value="7200">2 hours</option><option value="14400">4 hours</option>
+        <option value="28800">8 hours</option><option value="86400">24 hours</option>
+      </select>
+    </div>
+    <button class="btn icon" id="pauseBtn" title="Pause updates (P)" aria-label="Pause updates" aria-pressed="false">
+      <svg class="i-pause" viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="3" width="3" height="10" rx="1"/><rect x="9.5" y="3" width="3" height="10" rx="1"/></svg>
+      <svg class="i-play" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.2v9.6a.6.6 0 0 0 .9.5l7.6-4.8a.6.6 0 0 0 0-1L5.4 2.7a.6.6 0 0 0-.9.5Z"/></svg>
+    </button>
+    <button class="btn icon" id="csvBtn" title="Download history as CSV" aria-label="Download history as CSV" popovertarget="csvMenu">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v8m0 0 3-3m-3 3-3-3M3 13.5h10"/></svg>
+    </button>
+    <button class="btn icon" id="themeBtn" title="Switch theme (T)" aria-label="Switch theme">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 0 0 11z" fill="currentColor"/></svg>
+    </button>
+    <button class="btn icon" id="settingsBtn" title="Settings" aria-label="Settings">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M2.5 4.5h6m3 0h2M2.5 11.5h2m3 0h6"/><circle cx="10" cy="4.5" r="1.6"/><circle cx="6" cy="11.5" r="1.6"/></svg>
+    </button>
+  </header>
+
+  <div class="body">
+    <aside class="rail" id="rail" aria-label="Models">
+      <div class="rail-resizer" id="railResizer" role="separator" aria-orientation="vertical" aria-controls="rail" aria-label="Resize model list"
+           tabindex="0" aria-valuemin="200" aria-valuemax="640" aria-valuenow="340" title="Drag to resize. Double-click to reset."></div>
+      <div class="rail-head"><h2>Models</h2><span class="cap num" id="railCap"></span></div>
+      <input class="field filter" id="modelFilter" placeholder="Filter models  ( / )" aria-label="Filter models">
+      <ul class="model-list" id="modelList"></ul>
+      <div class="rail-foot" id="railFoot">Enter a server URL to begin.</div>
+    </aside>
+
+    <main id="main">
+      <section class="hero" aria-label="Selected model">
+        <div class="hero-text">
+          <div class="org" id="heroOrg">llama.cpp</div>
+          <h1 id="heroTitle">Connect to a llama.cpp server</h1>
+          <div class="chips" id="heroChips"></div>
+        </div>
+        <div class="hero-actions" id="heroActions"></div>
+      </section>
+
+      <div class="notices" id="notices" aria-live="polite"></div>
+
+      <section class="kpis" id="kpis" aria-label="Key signals"></section>
+
+      <div class="zoombar" role="toolbar" aria-label="Chart time range">
+        <span class="zoom-range" id="zoomRange" aria-live="polite"></span>
+        <span class="zoom-hint faint">Drag across a chart to zoom in. Ctrl or ⌘ + scroll zooms, Shift + drag pans, double-click zooms out.</span>
+        <div class="zoom-btns">
+          <button class="btn icon" id="zoomOut" title="Zoom out (−)" aria-label="Zoom out"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 8h9"/></svg></button>
+          <button class="btn icon" id="zoomIn" title="Zoom in (+)" aria-label="Zoom in"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 8h9M8 3.5v9"/></svg></button>
+          <button class="btn" id="zoomLive" title="Back to live (0)">Back to live</button>
+        </div>
+      </div>
+      <!-- order: throughput, speculative decoding (models that use it), slots, then concurrency and time per token -->
+      <section class="charts" aria-label="Throughput">
+        <div class="panel">
+          <div class="panel-head"><h2>Generation throughput</h2><div class="legend" id="lg-gen"></div></div>
+          <div class="chart-wrap" id="ch-gen"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Prompt processing</h2><div class="legend" id="lg-prefill"></div></div>
+          <div class="chart-wrap" id="ch-prefill"></div>
+        </div>
+        <div class="panel" id="specPanel" hidden>
+          <div class="panel-head"><h2>Speculative decoding</h2><div class="legend" id="lg-spec"></div></div>
+          <div class="spec-body">
+            <div class="chart-wrap" id="ch-spec"></div>
+            <div class="spec-pos" id="specPos"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-label="Slots">
+        <div class="panel-head">
+          <h2>Slots</h2>
+          <div class="legend">
+            <span><i class="cached"></i>From cache</span>
+            <span><i style="background:var(--s-prefill)"></i>Prompt processed</span>
+            <span><i style="background:var(--s-gen)"></i>Generated</span>
+            <span><i class="dash"></i>Remaining budget</span>
+          </div>
+        </div>
+        <div class="slots" id="slots"></div>
+        <div class="slots-note" id="slotsNote"></div>
+      </section>
+
+      <section class="charts" aria-label="Concurrency and time per token">
+        <div class="panel" id="concPanel">
+          <div class="panel-head"><h2>Concurrency</h2><div class="legend" id="lg-conc"></div></div>
+          <div class="chart-wrap" id="ch-conc"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Time per output token</h2><div class="legend" id="lg-tpot"></div></div>
+          <div class="chart-wrap" id="ch-tpot"></div>
+        </div>
+      </section>
+
+      <section class="lower">
+        <div class="panel" aria-label="Model details">
+          <div class="panel-head"><h2>Model details</h2><span class="hint" id="detailsHint"></span></div>
+          <div id="details"></div>
+        </div>
+        <div class="panel" aria-label="Events">
+          <div class="panel-head"><h2>Events</h2><button class="btn" id="clearEvents">Clear</button></div>
+          <ul class="events" id="events"></ul>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="csvMenu" class="menu" popover role="group" aria-labelledby="csvMenuTitle">
+  <div class="hint" id="csvMenuTitle">Download history as CSV</div>
+  <button class="btn" data-csv="one" id="csvOne">This model</button>
+  <button class="btn" data-csv="all" id="csvAll">All models, one file</button>
+</div>
+<dialog id="settings">
+  <form method="dialog">
+    <h2>Settings</h2>
+    <fieldset>
+      <legend>Authentication</legend>
+      <label for="apiKey">API key (if the server uses <code>--api-key</code>)</label>
+      <input class="field" id="apiKey" type="password" autocomplete="off">
+      <label class="row-full"><input type="checkbox" id="rememberKey"><span>Remember the key in this browser (stored unencrypted in localStorage)</span></label>
+    </fieldset>
+    <fieldset>
+      <legend>Thresholds</legend>
+      <label for="tpotWarn">Time per output token, warning (ms)</label>
+      <input class="field num" id="tpotWarn" type="number" min="1" step="1">
+      <label for="tpotCrit">Time per output token, critical (ms)</label>
+      <input class="field num" id="tpotCrit" type="number" min="1" step="1">
+      <label for="rttWarn">Server response time, warning (ms)</label>
+      <input class="field num" id="rttWarn" type="number" min="1" step="1">
+      <p class="help">The defaults (100 ms and 250 ms per token, roughly 10 and 4 tokens/s) follow reading-speed targets for chat. Raise them for large models on CPU.</p>
+    </fieldset>
+    <fieldset>
+      <legend>Polling</legend>
+      <label class="row-full"><input type="checkbox" id="slotsWhenBusy"><span>Read slot detail only while the model is busy. Reading <code>/slots</code> wakes a sleeping model and resets its idle timer, so leave this on if you use <code>--sleep-idle-seconds</code>.</span></label>
+      <label class="row-full"><input type="checkbox" id="pauseHidden"><span>Pause while this tab is in the background</span></label>
+    </fieldset>
+    <div class="actions">
+      <button class="btn" value="save">Save settings</button>
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+/* ═════════════════════════ §1 config & persistence ═════════════════════════ */
+const VERSION = "2.0.1";
+const RETENTION_SEC = 24 * 3600;     // history kept in memory per model, whatever the visible window
+const CACHE_WINDOW_SEC = 120;         // window for the live prompt-cache reuse tile
+const PROPS_REFRESH_MS = 30000;
+const REQUEST_TIMEOUT_MS = 8000;
+const INTERVALS = [1000, 2000, 5000, 10000, 30000];                    // refresh choices, ms (the Refresh menu)
+const WINDOWS = [60, 300, 900, 1800, 3600, 7200, 14400, 28800, 86400]; // window choices, s (the Window menu)
+
+const DEFAULTS = {
+  servers: [], lastServer: "", interval: 2000, window: 900, theme: null,
+  apiKeys: {},                        // only filled when "remember key" is ticked
+  thresholds: { tpotWarn: 100, tpotCrit: 250, rttWarn: 500 },
+  slotsWhenBusy: true, pauseHidden: false, railWidth: 340,
+};
+/** Settings a link (?interval=, ?window=) overrides for this page only: the saved values, kept until the user picks one. */
+const linkOverride = {};
+const store = {
+  key: "llamascope.v1",
+  load() {
+    let raw = {};
+    try { raw = JSON.parse(localStorage.getItem(this.key) || "{}"); } catch {}
+    return sanitize(raw);
+  },
+  save(cfg) { try { localStorage.setItem(this.key, JSON.stringify({ ...cfg, ...linkOverride })); } catch {} },
+};
+/** Saved settings may come from an older or newer version, or be damaged: keep each field only if it is valid. */
+function sanitize(raw) {
+  const c = structuredClone(DEFAULTS), r = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const str = v => typeof v === "string", pos = v => typeof v === "number" && v > 0 && Number.isFinite(v);
+  if (Array.isArray(r.servers)) c.servers = r.servers.filter(str).slice(0, 8);
+  if (str(r.lastServer)) c.lastServer = r.lastServer;
+  if (INTERVALS.includes(r.interval)) c.interval = r.interval;
+  if (WINDOWS.includes(r.window)) c.window = r.window;
+  if (r.theme === "light" || r.theme === "dark") c.theme = r.theme;
+  if (r.apiKeys && typeof r.apiKeys === "object" && !Array.isArray(r.apiKeys))
+    c.apiKeys = Object.fromEntries(Object.entries(r.apiKeys).filter(([, v]) => str(v)));
+  const t = r.thresholds && typeof r.thresholds === "object" ? r.thresholds : {};
+  for (const k of Object.keys(c.thresholds)) if (pos(t[k])) c.thresholds[k] = t[k];
+  if (typeof r.slotsWhenBusy === "boolean") c.slotsWhenBusy = r.slotsWhenBusy;
+  if (typeof r.pauseHidden === "boolean") c.pauseHidden = r.pauseHidden;
+  if (pos(r.railWidth)) c.railWidth = r.railWidth;
+  return c;
+}
+const cfg = store.load();
+
+/* ═════════════════════════ §2 server API client ═════════════════════════ */
+function normalizeUrl(raw) {
+  let u = (raw || "").trim();
+  if (!u) return "";
+  if (!/^https?:\/\//i.test(u)) u = "http://" + u;
+  return u.replace(/\/+$/, "").replace(/\/v1$/, "");
+}
+const STALE = Object.freeze({ ok: false, status: 0, data: null, ms: 0, error: "superseded", stale: true });
+/** gen: the connection generation the caller belongs to; replies for an older connection are dropped. */
+async function api(path, { method = "GET", body, timeout = REQUEST_TIMEOUT_MS, text = false, gen = S.gen } = {}) {
+  if (gen !== S.gen) return STALE;
+  const base = S.baseUrl;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  const headers = {};
+  if (S.apiKey) headers["Authorization"] = "Bearer " + S.apiKey;
+  if (body) headers["Content-Type"] = "application/json";
+  const t0 = performance.now();
+  try {
+    const res = await fetch(base + path, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: ctrl.signal, cache: "no-store" });
+    const ms = performance.now() - t0;
+    const raw = await res.text();
+    if (gen !== S.gen) return STALE;
+    // JSON, unless text was asked for; an error reply is read as JSON either way, for its message
+    let data = raw;
+    if (!text || !res.ok) try { data = JSON.parse(raw); } catch { data = text ? raw : null; }
+    return { ok: res.ok, status: res.status, data, ms, error: res.ok ? null : data?.error?.message || `HTTP ${res.status}` };
+  } catch (e) {
+    if (gen !== S.gen) return STALE;
+    return { ok: false, status: 0, data: null, ms: performance.now() - t0, error: e.name === "AbortError" ? "timed out" : "network error" };
+  } finally { clearTimeout(timer); }
+}
+/** Query string that targets one model in router mode without ever triggering a load. */
+function mq(id) { return S.mode === "router" ? `?model=${encodeURIComponent(id)}&autoload=false` : ""; }
+
+/* ═════════════════════════ §3 prometheus parser ═════════════════════════ */
+function parseProm(text) {
+  const out = { _labeled: {} };
+  for (const line of String(text).split("\n")) {
+    if (!line || line[0] === "#") continue;
+    const m = /^([a-zA-Z_:][\w:]*)(\{[^}]*\})?\s+(\S+)/.exec(line);
+    if (!m) continue;
+    const name = m[1].replace(/^llamacpp:/, ""), v = parseFloat(m[3]);
+    if (m[2]) (out._labeled[name] ||= []).push({ labels: m[2], v });
+    else out[name] = v;
+  }
+  return out;
+}
+
+/* ═════════════════════════ §4 ring buffer ═════════════════════════ */
+class Series {
+  constructor(fields) { this.fields = fields; this.t = []; this.iv = []; this.v = Object.fromEntries(fields.map(f => [f, []])); }
+  clear() { this.t.length = 0; this.iv.length = 0; for (const f of this.fields) this.v[f].length = 0; }
+  /** iv: the refresh interval in effect for this sample, so gap detection stays right after the interval changes */
+  push(t, row, iv = cfg.interval) {
+    // readings only ever go forward in time: a late reply that lost the race to a newer row is dropped
+    if (this.t.length && t <= this.t[this.t.length - 1]) return false;
+    this.t.push(t); this.iv.push(iv);
+    for (const f of this.fields) this.v[f].push(row[f] ?? NaN);
+    this.trim(t);
+    return true;
+  }
+  /** Drop readings older than 24 h, in batches (every ~5 min) rather than every poll: at 24 h a per-poll splice would shift 86k items each time. */
+  trim(now) {
+    const cutoff = now - RETENTION_SEC * 1000;
+    if (this.t.length && this.t[0] < cutoff - 300000) {
+      const n = lowerBound(this.t, cutoff);
+      this.t.splice(0, n); this.iv.splice(0, n); for (const f of this.fields) this.v[f].splice(0, n);
+    }
+  }
+  stats(f, since, until = Infinity) {
+    let sum = 0, n = 0, max = -Infinity;
+    for (let i = lowerBound(this.t, until + 1) - 1; i >= 0 && this.t[i] >= since; i--) {
+      const x = this.v[f][i]; if (!Number.isFinite(x)) continue; sum += x; n++; if (x > max) max = x;
+    }
+    return n ? { sum, avg: sum / n, max, n } : NO_STATS;
+  }
+  /** Index of the newest reading if it is recent enough to show as current (3 refreshes, at least 10 s), else -1.
+      Tiles, legends, the sidebar and the slots all use it, so a model that stopped answering reads as "—" everywhere. */
+  latest() {
+    const i = this.t.length - 1;
+    return i >= 0 && Date.now() - this.t[i] < Math.max(cfg.interval * 3, 10000) ? i : -1;
+  }
+  /** A field of the newest reading while it is current (see latest()), else NaN. */
+  current(f) { const i = this.latest(); return i >= 0 ? this.v[f][i] : NaN; }
+}
+const NO_STATS = Object.freeze({ sum: 0, avg: NaN, max: NaN, n: 0 });
+/** Every reading kept per poll, and its CSV column, in CSV order. */
+const COLUMNS = {
+  gen: "generation_tok_s", prefill: "prompt_tok_s", busy: "busy_slots", deferred: "waiting_requests", capacity: "slots_total",
+  tpot: "ms_per_output_token", cache: "prompt_cache_reuse", rtt: "server_rtt_ms",
+  specDraft: "drafted_tok_s", specWaste: "wasted_tok_s", specAcc: "draft_acceptance", specLen: "mean_accepted_length",
+  specSrc: "mean_accepted_length_source", specMax: "most_possible_tokens_per_step",
+  pTok: "prompt_tokens", pCached: "prompt_tokens_cached", pfUnknown: "prompt_speed_unknown",
+};
+const FIELDS = Object.keys(COLUMNS);
+/** The history of a model that was never read: render functions read it instead of checking for one. Never pushed to. */
+const NO_SERIES = new Series(FIELDS);
+
+/* ═════════════════════════ app state ═════════════════════════ */
+const S = {
+  baseUrl: "", apiKey: "", sessionKeys: {}, pendingKey: null, mode: null, routerProps: null, busyAct: null,
+  models: [], selected: null, userPicked: false,
+  paused: false, dirty: false, timer: null, ticking: false, tickStart: 0, kickPending: false, gen: 0, view: null,
+  conn: { state: "idle", rtt: NaN, health: [], authFailed: false, lastError: "" },
+  per: {}, sleep: {}, events: [], hoverT: null,
+};
+/** Per-model state: its history, and what was learned from the process now serving it (see resetInstance). */
+function per(id) {
+  if (!S.per[id]) resetInstance(S.per[id] = { id, series: new Series(FIELDS), port: null, inflight: false, inflightSince: 0, epoch: 0 });
+  return S.per[id];
+}
+/**
+ * Everything learned from one process, in one place, so a new process starts clean. The epoch counts resets: a poll
+ * that was asked before one (a slow reply, or one from before a lost connection) is dropped when it comes back.
+ */
+function resetInstance(p) {
+  Object.assign(p, {
+    epoch: p.epoch + 1, prev: null, metrics: null, props: null, propsAt: 0, caps: { metrics: null, slots: null },
+    slots: null, slotsPrev: null, slotSpeeds: {}, slotPrefill: {}, pfAcc: {}, pfFill: null, wasBusy: false, lastIdleT: 0,
+    win: [], cacheTotals: null, liveWin: [], specLast: null, specNow: null,
+    decodeSpeed: NaN, prefillSpeed: NaN, batch: NaN,
+  });
+}
+/** Start a model's readings over after a gap: nothing may be computed across two processes, or across an outage. */
+function breakLine(p, t) { resetInstance(p); if (p.series.t.length) p.series.push(t, {}); }
+/** A new process now serves this model (a restart, or a reload between two polls): start over, and say so. */
+function newInstance(p, why, t = Date.now()) {
+  breakLine(p, t);
+  logEvent("warning", `${shortName(p.id)} restarted (${why}). Its history continues after a gap.`);
+}
+/** A launch argument's value from the router's status.args ("--port 8081" or "--port=8081"), or "". */
+function argValue(m, flag) {
+  const a = arr(m?.status?.args).map(String), i = a.indexOf(flag);
+  if (i >= 0 && i + 1 < a.length) return a[i + 1];
+  const e = a.find(x => x.startsWith(flag + "="));
+  return e ? e.slice(flag.length + 1) : "";
+}
+/** The instance's port: the router starts every load on a new one, so a new port means a new process. */
+function instancePort(m) { const n = int(argValue(m, "--port")); return n > 0 ? n : null; }
+/**
+ * Asleep periods per model, [start, end] (end null while asleep), from /models. Charts draw them
+ * as a labelled band, so "asleep" reads differently from "no data".
+ */
+function noteSleep(id, asleep, t) {
+  if (!S.sleep[id] && !asleep) return;
+  const list = S.sleep[id] ||= [], open = list.length && list[list.length - 1][1] == null;
+  if (asleep && !open) list.push([t, null]);
+  else if (!asleep && open) list[list.length - 1][1] = t;
+  while (list.length && list[0][1] != null && list[0][1] < t - RETENTION_SEC * 1000) list.shift();
+}
+/** Close every open asleep period: after a lost connection the state is unknown. */
+function closeSleep(t) { for (const id of Object.keys(S.sleep)) noteSleep(id, false, t); }
+function sleepSpans(id, t0, t1) { const now = Date.now(); return (S.sleep[id] || []).map(([a, b]) => [a, b ?? now]).filter(([a, b]) => b > t0 && a < t1); }
+/** Readings further apart than this don't give a rate: too much may have happened in between. */
+const maxRateSpanMs = () => Math.max(3 * cfg.interval, 90000);
+
+/* ═════════════════════════ §5 metrics engine ═════════════════════════ */
+/**
+ * Turn two scrapes into rates. Counters are used rather than llama.cpp's own
+ * *_seconds gauges, because those gauges reset on every /metrics read and would
+ * be skewed by any other scraper (e.g. Prometheus) hitting the same instance.
+ */
+function derive(p, m, t, si) {
+  const out = { busy: m.requests_processing, deferred: m.requests_deferred, capacity: int(p.props?.total_slots) };
+  const prev = p.prev;
+  p.prev = { t, m };
+  if (!prev) return out;
+  const pm = prev.m, dt = (t - prev.t) / 1000;
+  if (dt <= 0) return out;
+  const d = k => (m[k] ?? 0) - (pm[k] ?? 0);
+  if (d("prompt_tokens_total") < 0 || d("tokens_predicted_total") < 0 || d("n_decode_total") < 0) {
+    newInstance(p, "its counters went back", t - 1);
+    Object.assign(p, { prev: { t, m }, metrics: m }); // this reading is the new instance's first
+    return out;
+  }
+  if (dt * 1000 > maxRateSpanMs()) { p.win = []; p.cacheTotals = null; p.batch = NaN; return out; }
+  const dP = d("prompt_tokens_total"), dPC = d("prompt_tokens_cached_total"), dPS = d("prompt_seconds_total");
+  const dG = d("tokens_predicted_total"), dGS = d("tokens_predicted_seconds_total"), dD = d("n_decode_total");
+
+  // Prompt speed. llama.cpp adds a prompt's tokens and its reading time to prompt_tokens_total /
+  // prompt_seconds_total when a batch produces output (the prompt is done) or every slot goes idle. When
+  // they move, their ratio is the server's own measure (the log's "prompt eval time" line): use it. While a
+  // prompt is being read, the counters stay flat: use the live estimate from slots (slotRates). Seconds are
+  // printed with 6 significant digits, so a prompt read in a tiny fraction of the total can't be timed from
+  // them: no value then, rather than a wrong one. A blank with a known reason is flagged (pfUnknown):
+  // 1 = prompt being read, too few batches yet; 2 = too short to time; 3 = was 1, filled in once timed.
+  const promptSpeed = dP > 0 && dPS > 0 && dPS >= 20 * printStep(m.prompt_seconds_total) ? dP / dPS : NaN;
+  if (promptSpeed > 0) out.prefill = p.prefillSpeed = promptSpeed;
+  else if (si?.prefillRate > 0) out.prefill = p.prefillSpeed = si.prefillRate;
+  else if (si?.prefillUnknown) { out.prefill = NaN; out.pfUnknown = 1; }
+  else if (dP > 0) { out.prefill = NaN; out.pfUnknown = 2; }
+  else out.prefill = 0;
+  fillPromptBlanks(p, out.prefill, t, promptSpeed > 0);
+  // batch size per decode step over this interval, recovered from llama.cpp's lifetime average (older builds don't send
+  // it); none for an interval without decode calls, so an idle model doesn't show the last busy stretch's figure
+  const B = m.n_busy_slots_per_decode, pB = pm.n_busy_slots_per_decode;
+  p.batch = dD > 0 && Number.isFinite(B) && Number.isFinite(pB) ? (B * m.n_decode_total - pB * pm.n_decode_total) / dD : NaN;
+
+  // Per-request decode speed: live from slots while generating, otherwise from the requests that finished. It is
+  // reported only while generation is seen now (live slot speeds, a request that finished in this interval, or,
+  // without slot detail, busy slots). A slot still reading its prompt isn't generating.
+  if (si?.decodeSpeed > 0) p.decodeSpeed = si.decodeSpeed;
+  else if (dG > 0 && dGS > 0) p.decodeSpeed = dG / dGS;
+  const generatingNow = dG > 0 || (si ? si.decodeSpeed > 0 : out.busy > 0);
+  out.tpot = generatingNow && p.decodeSpeed > 0 ? 1000 / p.decodeSpeed : NaN;
+
+  // generation throughput: live slot deltas when the slots were read; finished-request counters otherwise
+  // (exact for an idle model: anything generated since the last poll has finished)
+  out.gen = si?.genRate ?? dG / dt;
+
+  // prompt cache reuse over the last CACHE_WINDOW_SEC; each poll's own counts are kept too, so any range (a zoom) can work out its own
+  p.win.push({ t, dP, dPC });
+  while (p.win[0].t < t - CACHE_WINDOW_SEC * 1000) p.win.shift();
+  let sP = 0, sPC = 0; for (const r of p.win) { sP += r.dP; sPC += r.dPC; }
+  out.cache = sP + sPC > 0 ? sPC / (sP + sPC) : NaN;
+  out.pTok = dP; out.pCached = dPC;
+  p.cacheTotals = { processed: sP, cached: sPC };
+
+  // Speculative decoding. llama.cpp adds a request's draft counts only when the request finishes, so
+  // whenever some finish, their numbers become the last known values, held until the next ones finish.
+  // Speeds are per second of those requests' generation time (not per poll), so a finished request
+  // doesn't read as a one-second spike. Mean accepted length is what llama.cpp logs as "mean len":
+  // tokens gained per verification step (the target's own token + the accepted drafts).
+  const dSt = d("spec_decode_num_drafts_total");
+  if (dSt > 0) {
+    const dDr = d("spec_decode_num_draft_tokens_total"), dAc = d("spec_decode_num_accepted_tokens_total");
+    p.specLast = { t, draft: dGS > 0 ? dDr / dGS : NaN, waste: dGS > 0 ? Math.max(0, dDr - dAc) / dGS : NaN,
+      acc: dDr > 0 ? dAc / dDr : NaN, len: 1 + dAc / dSt, drafted: dDr / dSt,
+      pos: labeledDelta(m, pm, "spec_decode_num_accepted_tokens_per_pos_total", "position").map(x => x / dSt) };
+  }
+
+  // Live tokens per step while requests generate, so the chart moves before any of them finish. Each
+  // decode call is one verification step for every busy slot: tokens ÷ (decode calls × busy slots), over
+  // intervals where the same requests generate throughout (no prompt reading). 10 s window. llama.cpp
+  // prints counters with 6 significant digits, so past a million the window waits for enough calls.
+  let liveLen = NaN;
+  if (si?.prefillTok === 0 && si.genTok > 0 && si.genSlots === out.busy && dD > 0 && specTypes(p.id)) {
+    p.liveWin = p.liveWin.filter(e => e.t > t - 10000);
+    p.liveWin.push({ t, tok: si.genTok, dec: dD * out.busy, n: dD });
+    let tok = 0, dec = 0, calls = 0; for (const e of p.liveWin) { tok += e.tok; dec += e.dec; calls += e.n; }
+    const step = printStep(m.n_decode_total); // rounded counters: enough calls to keep the error under 5%
+    if (calls >= (step > 1 ? 20 * step : 3) && dec > 0) liveLen = Math.max(1, tok / dec);
+  }
+  // the value shown: exact when requests finish, live while they generate, otherwise the last one
+  if (dSt > 0) p.specNow = { len: p.specLast.len, t, live: false };
+  else if (Number.isFinite(liveLen)) p.specNow = { len: liveLen, t, live: true };
+  // Recorded: what was measured in this poll, and the last values while requests are still running, so the line
+  // carries on through a generation. Nothing while the model is idle: the chart leaves a gap there instead of a flat
+  // line from requests long finished (the panel's header keeps the last value, with its time).
+  const running = out.busy > 0 || out.gen > 0, fresh = p.specNow?.t === t;
+  if (p.specLast && (p.specLast.t === t || running)) Object.assign(out, { specDraft: p.specLast.draft, specWaste: p.specLast.waste, specAcc: p.specLast.acc });
+  if (p.specNow && (fresh || running)) {
+    Object.assign(out, { specLen: p.specNow.len, specSrc: fresh ? (p.specNow.live ? 1 : 2) : 0 });
+    // Most possible tokens per step, 1 + drafted ÷ steps, only beside a value from the same finished requests: a live
+    // estimate covers other steps, so the two could cross. It changes when methods mix (MTP drafts a few tokens,
+    // n-gram methods can draft dozens), so it is a line, not a constant.
+    if (!p.specNow.live && p.specLast.drafted > 0) out.specMax = 1 + p.specLast.drafted;
+  }
+  return out;
+}
+
+/**
+ * A prompt read on an otherwise idle server can't be timed at first (see slotRates), so its first readings are blank
+ * (pfUnknown 1). The speed measured next is an average over a span that covers them: the line fit runs from the
+ * prompt's first sight, and the counters, when the prompt finishes, cover all of it. So those blanks are filled in
+ * with it (flagged 3), and follow the estimate as it improves until the counters give the server's own figure, which
+ * is final. The line then runs through the whole prompt instead of breaking at its start, and shows only measured
+ * speeds. History is otherwise only ever appended to. A prompt that is never timed (say, unloaded mid-read) stays blank.
+ */
+function fillPromptBlanks(p, v, t, final) {
+  if (!(v > 0)) { p.pfFill = null; return; }
+  const s = p.series, flag = s.v.pfUnknown, n = s.t.length;
+  let i = n;
+  while (i > 0 && flag[i - 1] === 1) flag[--i] = 3;
+  if (i < n) p.pfFill = { from: s.t[i], to: s.t[n - 1] };                             // blanks this reading resolves
+  else if (!p.pfFill || p.pfFill.last !== s.t[n - 1]) { p.pfFill = null; return; } // nothing open, or the run broke
+  for (let k = lowerBound(s.t, p.pfFill.from); k < n && s.t[k] <= p.pfFill.to; k++) s.v.prefill[k] = v;
+  p.pfFill = final ? null : { ...p.pfFill, last: t };
+}
+/** The smallest change a /metrics value can show: llama.cpp prints values with 6 significant digits. */
+const printStep = v => (v > 0 ? 10 ** (Math.floor(Math.log10(v)) - 5) : 0);
+/** Per-label deltas of a labeled counter (e.g. one per draft position), as an array indexed by that label's number. */
+function labeledDelta(cur, prev, name, label) {
+  const re = new RegExp(label + '="(\\d+)"');
+  const read = mm => { const o = []; for (const e of arr(mm?._labeled?.[name])) {
+    const k = int(re.exec(e.labels)?.[1]); if (k >= 0 && k < 256) o[k] = e.v; } return o; };
+  const a = read(cur), b = read(prev);
+  return Array.from({ length: a.length }, (_, k) => Math.max(0, (a[k] ?? 0) - (b[k] ?? 0)));
+}
+
+const PF_MIN_BATCHES = 4;
+/** What derive() gets for a poll where the model was idle and its slots weren't read: nothing is running, so nothing is
+    being generated or read now. Throughput (genRate null) comes from the counters: requests that came and went since. */
+const IDLE_SLOTS = Object.freeze({ genRate: null, genTok: 0, genSlots: 0, decodeSpeed: NaN, prefillTok: 0, prefillRate: NaN, prefillUnknown: false });
+/**
+ * Live per-slot rates from consecutive /slots reads.
+ * Generation throughput: every token decoded since the last poll, from n_decoded. Per-request speed: n_decoded deltas of a
+ * task generating throughout the interval. Prompt speed: a line fitted through n_prompt_tokens_processed (below).
+ * Idle polls in between (slots not read) end at p.lastIdleT: nothing was running then, so a task running now started after it.
+ */
+function slotRates(p, slots, t) {
+  const prev = p.slotsPrev;
+  p.slotsPrev = { t, byId: Object.fromEntries(slots.map(s => [s.id, s])) };
+  p.slotSpeeds = {}; p.slotPrefill = {};
+  if (!prev) return null;
+  const idleSince = p.lastIdleT > prev.t, dt = (t - prev.t) / 1000, dtNew = (t - Math.max(prev.t, p.lastIdleT)) / 1000;
+  // idle polls (no slot read) still count as seeing the model; only a real silence voids the rates (dtNew <= dt)
+  if (!(dtNew > 0) || dtNew * 1000 > maxRateSpanMs()) return null;
+  let genRate = 0, genTok = 0, genSlots = 0, speedSum = 0, prefillTok = 0, prefillRate = 0, prefillSlots = 0, prefillUnknown = false;
+  for (const s of slots) {
+    if (s.id_task === undefined) continue; // a slot that never ran a task
+    const ps = prev.byId[s.id], same = ps?.id_task === s.id_task;
+    const decoded = s.next_token?.[0]?.n_decoded ?? 0, prevDecoded = same ? ps.next_token?.[0]?.n_decoded ?? 0 : 0;
+    const dpp = Math.max(0, (s.n_prompt_tokens_processed ?? 0) - (same ? (ps.n_prompt_tokens_processed ?? 0) : 0));
+    prefillTok += dpp;
+    // Prompt speed while reading, as llama.cpp's log reports it. llama.cpp reads a prompt in whole batches
+    // (--ubatch-size); a reading only shows that a batch finished since the previous one, and a batch can
+    // take longer than the refresh, so any single interval's rate is off by up to a whole batch. Instead,
+    // each batch is placed at the middle of the interval it finished in, and the speed is the slope of a
+    // line fitted through those points (tokens against time). Tokens read before the prompt was first
+    // seen are left out: when they were read is unknown. No speed is shown until PF_MIN_BATCHES batches
+    // are in: before that the fit can be far off (up to ±50% at 1.5 s per batch and 1 s refresh).
+    if (s.is_processing && !(decoded > 0)) {
+      let acc = same ? p.pfAcc[s.id] : null;
+      if (!acc || acc.task !== s.id_task) acc = p.pfAcc[s.id] = { task: s.id_task, t0: t, tok: 0, n: 0, sx: 0, sy: 0, sxx: 0, sxy: 0 };
+      else if (dpp > 0) {
+        acc.tok += dpp;
+        const x = ((prev.t + t) / 2 - acc.t0) / 1000;
+        acc.n++; acc.sx += x; acc.sy += acc.tok; acc.sxx += x * x; acc.sxy += x * acc.tok;
+      }
+      const den = acc.n * acc.sxx - acc.sx * acc.sx;
+      const r = acc.n >= PF_MIN_BATCHES && den > 0 ? (acc.n * acc.sxy - acc.sx * acc.sy) / den : NaN;
+      if (r > 0) { p.slotPrefill[s.id] = r; prefillRate += r; prefillSlots++; }
+      else prefillUnknown = true; // reading a prompt, too few batches to time yet
+    }
+    // Throughput: tokens decoded since the last poll, including all of a request that started since the previous read
+    // and the last tokens of one that finished since (same task, slot now idle). A new task that already finished is
+    // left out after idle polls: it may have finished before them, and their counters already hold it.
+    const dn = !same && !s.is_processing && idleSince ? 0 : decoded - prevDecoded;
+    if (dn > 0) {
+      genRate += dn / dtNew;
+      // Per-request speed, only from a request generating throughout the interval: where generation started, part of
+      // the interval was spent reading the prompt, so tokens / interval would understate the speed (and overstate
+      // time per token); where it finished, it stopped partway through.
+      if (same && s.is_processing && prevDecoded > 0) { const r = dn / dt; p.slotSpeeds[s.id] = r; speedSum += r; genTok += dn; genSlots++; }
+    }
+  }
+  // decodeSpeed: mean per-request speed of the slots generating throughout; prefillRate: sum over slots whose prompt can be timed
+  return { genRate, genTok, genSlots, decodeSpeed: genSlots ? speedSum / genSlots : NaN,
+    prefillTok, prefillRate: prefillSlots ? prefillRate : NaN, prefillUnknown };
+}
+
+/** A tile's status: [level, label], or null. capacity: the model's slot count (NaN if unknown). */
+function statusOf(kind, v, capacity = NaN) {
+  if (!Number.isFinite(v)) return null;
+  const T = cfg.thresholds, full = v >= (capacity || Infinity);
+  if (kind === "tpot") return v >= T.tpotCrit ? ["critical", "Slow"] : v >= T.tpotWarn ? ["warning", "Sluggish"] : ["good", "Fluent"];
+  if (kind === "queue") return v === 0 ? ["good", "No queue"] : full ? ["critical", "Saturated"] : ["warning", "Queuing"];
+  return full ? ["warning", "All slots busy"] : null; // busy
+}
+
+/* ═════════════════════════ §6 charts ═════════════════════════ */
+/** A theme colour or font. Looked up once per frame (drawCharts clears the cache), so a theme change shows on the next one. */
+const cssCache = new Map();
+function css(name) {
+  let v = cssCache.get(name);
+  if (v === undefined) cssCache.set(name, v = getComputedStyle(document.documentElement).getPropertyValue(name).trim());
+  return v;
+}
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * e;
+}
+const CHARTS = [];
+/* View range shared by every chart. Live: the last cfg.window seconds, sliding.
+   Zoomed: a fixed range (S.view) that stays put while collection continues. */
+const minSpanMs = () => Math.max(30000, cfg.interval * 10);
+function viewRange() {
+  if (S.view) return { t0: S.view.t0, t1: S.view.t1, live: false };
+  const t1 = Date.now();
+  return { t0: t1 - cfg.window * 1000, t1, live: true };
+}
+function setView(t0, t1) {
+  const now = Date.now(), oldest = now - RETENTION_SEC * 1000;
+  const span = Math.min(Math.max(t1 - t0, minSpanMs()), RETENTION_SEC * 1000);
+  if (t1 > now) t1 = now;
+  t0 = t1 - span;
+  if (t0 < oldest) { t0 = oldest; t1 = Math.min(now, t0 + span); }
+  S.view = { t0, t1 };
+  renderAll();
+}
+/** factor < 1 zooms in, > 1 zooms out, around time c (default: middle of the view). */
+function zoomBy(factor, c) {
+  const r = viewRange();
+  if (!Number.isFinite(c)) c = (r.t0 + r.t1) / 2; // also when the pointer's time is unknown (a chart not drawn yet)
+  const span = (r.t1 - r.t0) * factor, frac = (c - r.t0) / (r.t1 - r.t0);
+  setView(c - span * frac, c + span * (1 - frac));
+}
+/** Toolbar and keyboard zoom: while live, step through the window choices and stay live; when zoomed, halve or double. */
+function zoomStep(dir) {
+  if (S.view) return zoomBy(dir < 0 ? 0.5 : 2);
+  const next = WINDOWS[Math.min(Math.max(WINDOWS.indexOf(cfg.window) + dir, 0), WINDOWS.length - 1)];
+  if (next !== cfg.window) setWindow(next);
+}
+/** A refresh or window the user picks replaces a link's (?interval=, ?window=), in the link and in the saved settings. */
+function choose(key, value) { cfg[key] = value; delete linkOverride[key]; store.save(cfg); setUrlParams({}, [key]); }
+function setWindow(sec) { choose("window", sec); $("windowSel").value = String(sec); S.view = null; renderAll(); }
+function goLive() { if (!S.view) return; S.view = null; renderAll(); }
+
+class TimeChart {
+  constructor(host, opts) {
+    this.host = host; this.o = opts;
+    this.title = host.closest(".panel")?.querySelector("h2")?.textContent || host.id; // names the chart in error reports
+    this.geo = null;      // the last draw's plot geometry, for pointer → time
+    this.drag = null;     // brush or pan in progress
+    this.hovered = false; // the pointer is over this chart (only it shows a tooltip)
+    this.canvas = document.createElement("canvas"); host.appendChild(this.canvas);
+    this.tip = document.createElement("div"); this.tip.className = "tooltip"; host.appendChild(this.tip);
+    this.ctx = this.canvas.getContext("2d");
+    new ResizeObserver(() => drawCharts()).observe(host);
+    const c = this.canvas;
+    c.addEventListener("pointermove", e => {
+      S.hoverT = this.xToT(e.offsetX); this.hovered = true;
+      if (this.drag?.mode === "brush") this.drag.x1 = this.clampX(e.offsetX);
+      if (this.drag?.mode === "pan") {
+        const { w, t0, t1 } = this.geo, dt = ((e.offsetX - this.drag.x0) / w) * (t1 - t0);
+        setView(this.drag.v0 - dt, this.drag.v1 - dt);
+        S.hoverT = null;
+      }
+      drawCharts();
+    });
+    c.addEventListener("pointerleave", () => { if (this.drag) return; S.hoverT = null; this.hovered = false; drawCharts(); });
+    c.addEventListener("pointerdown", e => {
+      if (e.button !== 0 || !this.geo) return;
+      c.setPointerCapture(e.pointerId);
+      const r = viewRange();
+      this.drag = e.shiftKey ? { mode: "pan", x0: e.offsetX, v0: r.t0, v1: r.t1 } : { mode: "brush", x0: this.clampX(e.offsetX), x1: this.clampX(e.offsetX) };
+      if (e.shiftKey) c.style.cursor = "grabbing";
+    });
+    const end = e => {
+      const d = this.drag; this.drag = null; c.style.cursor = "";
+      if (d?.mode === "brush" && Math.abs(d.x1 - d.x0) >= 6) {
+        const a = this.xToT(Math.min(d.x0, d.x1)), b = this.xToT(Math.max(d.x0, d.x1));
+        setView(a, b);
+      }
+      if (e.type === "pointercancel") { S.hoverT = null; this.hovered = false; }
+      drawCharts();
+    };
+    c.addEventListener("pointerup", end); c.addEventListener("pointercancel", end);
+    c.addEventListener("dblclick", e => { e.preventDefault(); if (S.view) zoomBy(2, this.xToT(e.offsetX)); else zoomStep(1); }); // live stays live
+    // Ctrl/⌘ + scroll (and trackpad pinch, which arrives as Ctrl + wheel) zooms around the pointer; plain scroll still scrolls the page
+    c.addEventListener("wheel", e => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const px = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY; // lines or pages → pixels
+      zoomBy(Math.exp(Math.max(-1, Math.min(1, px / 300))), this.xToT(e.offsetX));
+    }, { passive: false });
+    CHARTS.push(this);
+  }
+  clampX(x) { const { l, w } = this.geo || { l: 0, w: 0 }; return Math.min(Math.max(x, l), l + w); }
+  xToT(x) { const { l, w, t0, t1 } = this.geo || {}; if (!w) return null; return t0 + (Math.min(Math.max(x - l, 0), w) / w) * (t1 - t0); }
+  draw() {
+    const { canvas, ctx, o } = this;
+    const W = this.host.clientWidth, H = this.host.clientHeight, dpr = window.devicePixelRatio || 1;
+    if (!W || !H) return;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) { canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr); }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    const p = selectedState(), ser = p?.series ?? NO_SERIES;
+    const { t0, t1 } = viewRange();
+    const l = 46, r = 10, top = 10, bot = 22, w = W - l - r, h = H - top - bot;
+    this.geo = { l, w, t0, t1 };
+    const text3 = css("--text-3"), line = css("--line-soft"), surface = css("--panel");
+    ctx.font = "11px " + css("--font");
+
+    // Dense ranges (more than ~2 samples per pixel) are grouped into fixed clock-aligned buckets
+    // (e.g. every 10 s on the clock), not pixel columns. A bucket's samples never change as the live
+    // window slides, so the drawn line holds still; only the newest bucket updates as data arrives.
+    const pad = cfg.interval * 2;
+    const spanMs = t1 - t0, dense = (lowerBound(ser.t, t1) - lowerBound(ser.t, t0)) / Math.max(w, 1) > 2;
+    const bucketMs = dense ? (BUCKETS_S.find(b => b * 1000 >= spanMs / Math.max(w, 1)) ?? 3600) * 1000 : 0;
+    // only the samples in view, starting at a bucket boundary so the first bucket is complete
+    const from = dense ? Math.floor((t0 - pad) / bucketMs) * bucketMs : t0 - pad;
+    const i0 = lowerBound(ser.t, from), i1 = lowerBound(ser.t, t1 + pad);
+
+    // y domain
+    let vmax = 0, any = false;
+    for (const s of o.series) { const vs = ser.v[s.key]; for (let i = i0; i < i1; i++) { const x = vs[i]; if (x === x) { any = true; if (x > vmax) vmax = x; } } }
+    const refs = (o.refs ? o.refs(p) : []).filter(r => Number.isFinite(r.value));
+    for (const rf of refs) if (rf.value > vmax && rf.include !== false) vmax = rf.value;
+    const fixed = o.yMax ? o.yMax(vmax) : NaN; // a chart with a known ceiling ends there
+    const ymax = fixed > 0 && fixed >= vmax ? fixed : niceMax(vmax * 1.08 || (o.minMax || 1));
+    const X = t => l + ((t - t0) / (t1 - t0)) * w, Y = v => top + h - (v / ymax) * h;
+
+    // grid + y labels
+    ctx.strokeStyle = line; ctx.lineWidth = 1; ctx.fillStyle = text3; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    for (let i = 0; i <= 4; i++) {
+      const v = (ymax / 4) * i, y = Math.round(Y(v)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(l, y); ctx.lineTo(l + w, y); ctx.stroke();
+      ctx.fillText(fmtAxis(v), l - 8, y);
+    }
+    // x labels on local-time boundaries
+    const span = (t1 - t0) / 1000;
+    const step = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200].find(s => span / s <= 6) || 43200;
+    const stepMs = step * 1000, tz = new Date(t0).getTimezoneOffset() * 60000;
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    for (let t = Math.ceil((t0 - tz) / stepMs) * stepMs + tz; t <= t1; t += stepMs) {
+      const label = fmtClock(t, step < 60), half = ctx.measureText(label).width / 2;
+      if (X(t) - half >= 0 && X(t) + half <= W) ctx.fillText(label, X(t), top + h + 6); // skip labels that would be cut off
+    }
+
+    // references (capacity, thresholds)
+    let lastLabelY = -Infinity;
+    for (const rf of refs.slice().sort((a, b) => b.value - a.value)) {
+      if (rf.value > ymax) continue;
+      const y = Math.round(Y(rf.value)) + 0.5;
+      ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = rf.color ? css(rf.color) : text3; ctx.lineWidth = 1.25;
+      ctx.beginPath(); ctx.moveTo(l, y); ctx.lineTo(l + w, y); ctx.stroke(); ctx.restore();
+      const below = y - 16 < top; // keep the label inside the plot when the line is near the top
+      const ly = below ? y + 4 : y - 15; // label's top edge
+      if (Math.abs(ly - lastLabelY) < 14) continue; // too close to the one above: the line stays, the label goes
+      lastLabelY = ly;
+      ctx.fillStyle = text3; ctx.textAlign = "left"; ctx.textBaseline = below ? "top" : "bottom"; ctx.fillText(rf.label, l + 6, below ? y + 4 : y - 3);
+    }
+
+    // asleep periods: a hatched band with a label, behind the lines
+    const naps = S.selected ? sleepSpans(S.selected, t0, t1) : [];
+    for (const [a, b] of naps) {
+      const xa = Math.max(l, X(a)), xb = Math.min(l + w, X(b)); if (xb - xa < 1) continue;
+      ctx.fillStyle = hatch(ctx, text3); ctx.fillRect(xa, top, xb - xa, h);
+      ctx.fillStyle = text3; ctx.textAlign = "left"; ctx.textBaseline = "top";
+      if (xb - xa >= ctx.measureText("Asleep").width + 12) ctx.fillText("Asleep", xa + 6, top + 4);
+    }
+    const napAt = S.hoverT >= t0 && S.hoverT <= t1 && naps.some(([a, b]) => S.hoverT >= a && S.hoverT <= b);
+
+    if (!any) {
+      if (!naps.length) {
+        ctx.fillStyle = text3; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+        ctx.font = "12.5px " + css("--font");
+        ctx.fillText(S.view ? "No data in this range" : emptyText() || o.empty || "Waiting for data", l + w / 2, top + h / 2);
+      }
+      this.drawBrush(top, h);
+      if (napAt) this.asleepTip(X(S.hoverT), top, h, W); else this.tip.style.display = "none";
+      return;
+    }
+
+    // series. Dense: each bucket draws its min–max range as a light band (short spikes stay visible) and its
+    // average as a line (the trend stays readable). This keeps a 24 h view fast. Gaps are never bridged. A series
+    // may name a flag field (why) for blanks with a known reason, which the tooltip explains, and may ask that
+    // each stretch of data rise from 0 (rise), so a stretch that starts after a break never starts in mid-air.
+    ctx.save(); ctx.beginPath(); ctx.rect(l, top - 2, w, h + 4); ctx.clip();
+    // a gap is more than 3.5 polls (at least 8 s) without a sample, judged by each sample's own refresh interval
+    const isGap = (i, prevT) => ser.t[i] - prevT > Math.max(Math.max(ser.iv[i] || cfg.interval, ser.iv[i - 1] || cfg.interval) * 3.5, 8000);
+    for (const s of o.series) {
+      const col = css(s.color), vs = ser.v[s.key];
+      const segs = []; let cur = [], prevT = null, b = null;
+      // a segment is a list of [x, value, min, max]; min/max equal the value when not dense
+      const flush = () => { if (b) { cur.push([X((b.k + 0.5) * bucketMs), b.sum / b.n, b.min, b.max]); b = null; } };
+      const endSeg = () => { flush(); if (cur.length) segs.push(cur); cur = []; };
+      for (let i = i0; i < i1; i++) {
+        const t = ser.t[i], v = vs[i];
+        if (v !== v || (prevT !== null && isGap(i, prevT))) { endSeg(); if (v !== v) { prevT = null; continue; } }
+        prevT = t;
+        if (!dense) { cur.push([X(t), v, v, v]); continue; }
+        const k = Math.floor(t / bucketMs);
+        if (b && k !== b.k) flush();
+        if (!b) b = { k, sum: v, n: 1, min: v, max: v };
+        else { b.sum += v; b.n++; if (v < b.min) b.min = v; if (v > b.max) b.max = v; }
+      }
+      endSeg();
+      for (const sg of segs) {
+        if (s.area) {
+          const grad = ctx.createLinearGradient(0, top, 0, top + h);
+          grad.addColorStop(0, hexA(col, 0.18)); grad.addColorStop(1, hexA(col, 0.02));
+          ctx.beginPath(); ctx.moveTo(sg[0][0], Y(0));
+          for (const q of sg) ctx.lineTo(q[0], Y(q[1]));
+          ctx.lineTo(sg[sg.length - 1][0], Y(0)); ctx.closePath(); ctx.fillStyle = grad; ctx.fill();
+        }
+        if (dense) { // min–max band
+          ctx.beginPath(); ctx.moveTo(sg[0][0], Y(sg[0][3]));
+          for (const q of sg) ctx.lineTo(q[0], Y(q[3]));
+          for (let k = sg.length - 1; k >= 0; k--) ctx.lineTo(sg[k][0], Y(sg[k][2]));
+          ctx.closePath(); ctx.fillStyle = hexA(col, 0.28); ctx.fill();
+        }
+        ctx.beginPath(); ctx.lineJoin = "round"; ctx.lineCap = "round"; ctx.strokeStyle = col; ctx.lineWidth = s.dash || dense ? 1.5 : 2;
+        ctx.setLineDash(s.dash || []);
+        if (s.step && !dense) sg.forEach((q, i) => { if (i === 0) ctx.moveTo(q[0], Y(q[1])); else { ctx.lineTo(q[0], Y(sg[i - 1][1])); ctx.lineTo(q[0], Y(q[1])); } });
+        else {
+          if (s.rise && sg[0][1] > 0) { ctx.moveTo(sg[0][0], Y(0)); ctx.lineTo(sg[0][0], Y(sg[0][1])); } else ctx.moveTo(sg[0][0], Y(sg[0][1]));
+          for (let i = 1; i < sg.length; i++) ctx.lineTo(sg[i][0], Y(sg[i][1]));
+        }
+        ctx.stroke(); ctx.setLineDash([]);
+        if (sg.length === 1 && !(s.rise && sg[0][1] > 0)) { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(sg[0][0], Y(sg[0][1]), 2.5, 0, 7); ctx.fill(); }
+      }
+    }
+    ctx.restore();
+    this.drawBrush(top, h);
+
+    // crosshair (synced across charts) + tooltip on the hovered one. In a dense view it describes the bucket
+    // the line shows (average, with the min–max range); otherwise the nearest sample.
+    if (S.hoverT && S.hoverT >= t0 && S.hoverT <= t1 && this.drag?.mode !== "pan") {
+      let hx, when, vals = null, tipIdx = -1;
+      if (dense) {
+        const k = Math.floor(S.hoverT / bucketMs), a = lowerBound(ser.t, k * bucketMs), z = lowerBound(ser.t, (k + 1) * bucketMs);
+        if (z > a) {
+          tipIdx = z - 1;
+          hx = X((k + 0.5) * bucketMs);
+          when = `${fmtClock(k * bucketMs, true)} to ${fmtClock((k + 1) * bucketMs, true)}`;
+          vals = o.series.map(s => { let sum = 0, n = 0, mn = Infinity, mx = -Infinity;
+            for (let i = a; i < z; i++) { const v = ser.v[s.key][i]; if (v === v) { sum += v; n++; if (v < mn) mn = v; if (v > mx) mx = v; } }
+            return n ? { v: sum / n, min: mn, max: mx } : null; });
+        }
+      } else {
+        const i = nearestIdx(ser.t, S.hoverT);
+        if (i >= 0 && Math.abs(ser.t[i] - S.hoverT) < Math.max(cfg.interval * 2, (t1 - t0) / 200)) {
+          hx = X(ser.t[i]); when = fmtClock(ser.t[i], true); tipIdx = i;
+          vals = o.series.map(s => { const v = ser.v[s.key][i]; return v === v ? { v } : null; });
+        }
+      }
+      if (napAt && (!vals || vals.every(v => !v))) { this.asleepTip(X(S.hoverT), top, h, W); return; }
+      if (vals) {
+        const x = this.crosshair(hx, top, h), avgFmt = o.fmtAvg || o.fmt;
+        let rows = "";
+        o.series.forEach((s, j) => {
+          const d = vals[j], sw = `<i style="background:${css(s.color)}"></i>`;
+          if (!d) { const why = s.why && tipIdx >= 0 && ser.v[s.why][tipIdx] > 0 && s.whyTip?.(ser.v[s.why][tipIdx]);
+            rows += `<div class="tt-row"><span>${sw}${s.label}</span><b>${why || "no data"}</b></div>`; return; }
+          ctx.fillStyle = css(s.color); ctx.strokeStyle = surface; ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(x, Y(d.v), 4.5, 0, 7); ctx.fill(); ctx.stroke();
+          if (d.min === undefined) { rows += `<div class="tt-row"><span>${sw}${s.label}</span><b>${o.fmt(d.v)}</b></div>`; return; }
+          rows += `<div class="tt-row"><span>${sw}${s.label}, average</span><b>${avgFmt(d.v)}</b></div>`;
+          if (d.max > d.min) rows += `<div class="tt-row tt-sub"><span>range</span><span>${o.fmt(d.min).replace(/ .*$/, "")} to ${o.fmt(d.max)}</span></div>`;
+        });
+        if (o.tipExtra && tipIdx >= 0) for (const [k, v] of o.tipExtra(ser, tipIdx)) rows += `<div class="tt-row"><span>${k}</span><b>${v}</b></div>`;
+        this.showTip(x, `<div class="tt-time">${when}</div>${rows}`, top, W);
+        return;
+      }
+    }
+    this.tip.style.display = "none";
+  }
+  /** The vertical hover line; returns its pixel-aligned x. */
+  crosshair(hx, top, h) {
+    const { ctx } = this, x = Math.round(hx) + 0.5;
+    ctx.strokeStyle = css("--text-3"); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + h); ctx.stroke();
+    return x;
+  }
+  /** The tooltip beside the crosshair, on the side with room; only on the chart under the pointer, never mid-drag. */
+  showTip(x, html, top, W) {
+    if (!this.hovered || this.drag) { this.tip.style.display = "none"; return; }
+    this.tip.innerHTML = html; this.tip.style.display = "block";
+    const tw = this.tip.offsetWidth;
+    this.tip.style.left = (x + 14 + tw > W ? x - tw - 14 : x + 14) + "px";
+    this.tip.style.top = top + 4 + "px";
+  }
+  asleepTip(hx, top, h, W) {
+    this.showTip(this.crosshair(hx, top, h), `<div class="tt-time">${fmtClock(S.hoverT, true)}</div><div class="tt-row"><span>Model</span><b>asleep</b></div>`, top, W);
+  }
+  drawBrush(top, h) {
+    const d = this.drag;
+    if (d?.mode !== "brush" || Math.abs(d.x1 - d.x0) < 2) return;
+    const { ctx } = this, a = Math.min(d.x0, d.x1), wdt = Math.abs(d.x1 - d.x0), acc = css("--accent");
+    ctx.fillStyle = hexA(acc, 0.14); ctx.fillRect(a, top, wdt, h);
+    ctx.strokeStyle = hexA(acc, 0.7); ctx.lineWidth = 1; ctx.strokeRect(Math.round(a) + 0.5, top + 0.5, Math.round(wdt), h - 1);
+  }
+}
+/** Diagonal hatching for asleep bands, in the given ink at low strength. */
+function hatch(ctx, ink) {
+  if (hatch.key !== ink) {
+    const c = document.createElement("canvas"); c.width = c.height = 8; const g = c.getContext("2d");
+    g.strokeStyle = hexA(ink, 0.28); g.lineWidth = 1; g.beginPath(); g.moveTo(-2, 10); g.lineTo(10, -2); g.moveTo(-2, 2); g.lineTo(2, -2); g.moveTo(6, 10); g.lineTo(10, 6); g.stroke();
+    hatch.key = ink; hatch.img = c;
+  }
+  return ctx.createPattern(hatch.img, "repeat");
+}
+/** Bucket sizes (seconds) for dense ranges: the smallest that is at least one pixel wide is used. */
+const BUCKETS_S = [1, 2, 5, 10, 15, 20, 30, 60, 120, 180, 300, 600, 900, 1800, 3600];
+/** First index with arr[i] >= t (arr sorted ascending). */
+function lowerBound(arr, t) { let lo = 0, hi = arr.length; while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] < t) lo = m + 1; else hi = m; } return lo; }
+function emptyText() {
+  if (!S.baseUrl) return "Not connected";
+  if (S.conn.state === "down") return "Server unreachable";
+  if (S.conn.state === "loading") return "The server is loading its model";
+  if (S.conn.state === "connecting") return "Connecting…";
+  const m = selectedModel();
+  if (!m) return "No model selected";
+  const st = modelStatus(m);
+  if (st === "sleeping") return "Model is asleep";
+  if (!isRunning(m)) return st === "loading" ? "Loading model…" : "Model isn't loaded";
+  if (S.per[m.id]?.caps.metrics === false) return "Metrics are turned off";
+  return "";
+}
+/** Index of the element nearest to t (arr sorted ascending), or -1 if empty. */
+function nearestIdx(arr, t) {
+  if (!arr.length) return -1;
+  const i = Math.min(lowerBound(arr, t), arr.length - 1);
+  return i > 0 && Math.abs(arr[i - 1] - t) < Math.abs(arr[i] - t) ? i - 1 : i;
+}
+function hexA(hex, a) {
+  const h = hex.replace("#", ""); const n = parseInt(h.length === 3 ? h.split("").map(c => c + c).join("") : h, 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+let drawQueued = false, drawnAt = 0;
+/** Redraw every chart once, on the next frame, however many times this is called before it. */
+function drawCharts() {
+  if (drawQueued) return;
+  drawQueued = true;
+  requestAnimationFrame(() => {
+    drawQueued = false; drawnAt = Date.now(); cssCache.clear();
+    for (const c of CHARTS) guard(`${c.title} chart`, () => c.draw());
+  });
+}
+
+/* ═════════════════════════ §7 rendering ═════════════════════════ */
+const $ = id => document.getElementById(id);
+/** Replace an element's markup only when it changed, so buttons aren't rebuilt mid-click. */
+function setHtml(el, html) { if (typeof el === "string") el = $(el); if (el._html !== html) { el._html = html; el.innerHTML = html; } }
+/** URL updates must never break the app (some browsers refuse them on file:// pages). */
+function setUrlParams(set, del = []) {
+  try { const u = new URL(location.href); for (const [k, v] of Object.entries(set)) u.searchParams.set(k, v); for (const k of del) u.searchParams.delete(k); history.replaceState(null, "", u); } catch {}
+}
+const int = v => (v !== null && v !== "" && Number.isFinite(+v) ? +v : NaN); // server numbers, coerced
+const arr = v => (Array.isArray(v) ? v : []);                                   // server lists, or nothing
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+/** Every displayed number goes through the reader's locale, so thousands and decimal separators never mix. */
+const NF = {}, NFX = {};
+const nf = (v, digits) => (NF[digits] ||= new Intl.NumberFormat(undefined, { maximumFractionDigits: digits })).format(v);
+/** Exactly `digits` decimals ("2.97", "3.00"): for figures read against a log that prints them so. */
+const nfx = (v, digits) => (NFX[digits] ||= new Intl.NumberFormat(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })).format(v);
+function fmtNum(v, d = 1) {
+  if (!Number.isFinite(v)) return "—";
+  const a = Math.abs(v);
+  if (a >= 1e9) return nf(v / 1e9, 2) + "B";
+  if (a >= 1e6) return nf(v / 1e6, 2) + "M";
+  if (a >= 1e4) return nf(v / 1e3, 1) + "k";
+  if (a >= 100) return nf(Math.round(v), 0);
+  return nf(v, a < 10 ? d : Math.min(d, 1));
+}
+function fmtAxis(v) { return v >= 1000 ? fmtNum(v) : nf(v, 2); }
+/** Date and time formats, made once: toLocale*String() builds a new formatter on every call (about 40× slower). */
+const DTF = {
+  day: new Intl.DateTimeFormat([], { month: "short", day: "numeric" }),
+  hm: new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", hour12: false }),
+  hms: new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }),
+  full: new Intl.DateTimeFormat([], { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }),
+};
+/** "Dec 12 " for a time on another day than today, "" for today. */
+const fmtDay = t => (new Date(t).toDateString() === new Date().toDateString() ? "" : DTF.day.format(t) + " ");
+/** An event's time: with seconds today, with the date (and no seconds) on other days. */
+function fmtWhen(t) { const day = fmtDay(t); return day + fmtClock(t, !day); }
+const fmtClock = (t, secs) => (secs ? DTF.hms : DTF.hm).format(t);
+function fmtBytes(b) { if (!Number.isFinite(b)) return "—"; const g = b / 1024 ** 3; return g >= 1 ? nf(g, g >= 10 ? 1 : 2) + " GiB" : nf(b / 1024 ** 2, 0) + " MiB"; }
+function fmtSpan(sec) { return sec < 60 ? `${nf(Math.round(sec), 0)} s` : sec < 3600 ? `${nf(Math.round(sec / 60), 0)} min` : `${nf(sec / 3600, 1)} h`; }
+function fmtDur(s) { if (!Number.isFinite(s)) return "—"; return s < 1 ? nf(Math.round(s * 1000), 0) + " ms" : s < 60 ? nf(s, 1) + " s" : nf(Math.round(s / 60), 0) + " min"; }
+
+function splitId(id) {
+  const s = String(id || ""); const slash = s.lastIndexOf("/");
+  const org = slash > 0 ? s.slice(0, slash) : ""; let rest = slash > 0 ? s.slice(slash + 1) : s;
+  let quant = ""; const colon = rest.lastIndexOf(":"); if (colon > 0) { quant = rest.slice(colon + 1); rest = rest.slice(0, colon); }
+  return { org, name: rest.replace(/-GGUF$/i, ""), quant };
+}
+const shortName = id => { const p = splitId(id); return p.name + (p.quant ? ":" + p.quant : ""); };
+const modelById = id => S.models.find(m => m.id === id);
+const selectedModel = () => modelById(S.selected);
+/** The per-model state of the model on screen, if it was ever read (render functions never create it). */
+const selectedState = () => (S.selected ? S.per[S.selected] : undefined);
+function modelStatus(m) {
+  if (!m) return "unknown";
+  if (S.mode === "single") return "loaded";
+  const st = m.status, v = typeof st === "string" ? st : st?.value;
+  if (st?.failed) return "failed";
+  return typeof v === "string" && v ? v : "unknown";
+}
+const isRunning = m => ["loaded", "sleeping"].includes(modelStatus(m));
+const STATUS_LABEL = { loaded: "Loaded", loading: "Loading", sleeping: "Sleeping", unloaded: "Not loaded", failed: "Failed to load", downloading: "Downloading", downloaded: "Downloaded", incomplete: "Download incomplete", unknown: "Unknown" };
+const statusLabel = st => STATUS_LABEL[st] || st;
+
+const ICON = {
+  good: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13Zm2.9 4.2a.75.75 0 0 0-1.06.06L7.3 8.66 6.1 7.5a.75.75 0 1 0-1.04 1.08l1.75 1.7a.75.75 0 0 0 1.08-.04l3.07-3.48a.75.75 0 0 0-.06-1.06Z"/></svg>',
+  warning: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M7.13 2.04a1 1 0 0 1 1.74 0l5.82 10.2A1 1 0 0 1 13.82 13.7H2.18a1 1 0 0 1-.87-1.46ZM8 5.5a.75.75 0 0 0-.75.75v2.9a.75.75 0 0 0 1.5 0v-2.9A.75.75 0 0 0 8 5.5Zm0 6.6a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>',
+  critical: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.3 1.5h5.4l3.8 3.8v5.4l-3.8 3.8H5.3l-3.8-3.8V5.3ZM8 4.4a.75.75 0 0 0-.75.75v3.4a.75.75 0 0 0 1.5 0v-3.4A.75.75 0 0 0 8 4.4Zm0 7.3a.85.85 0 1 0 0-1.7.85.85 0 0 0 0 1.7Z"/></svg>',
+  info: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="2.5"/></svg>',
+};
+const statusHtml = s => s ? `<span class="status" data-l="${s[0]}">${ICON[s[0]]}${esc(s[1])}</span>` : "";
+
+function logEvent(level, msg) {
+  const last = S.events[0];
+  if (last && last.msg === msg && Date.now() - last.t < 60000) return;
+  S.events.unshift({ t: Date.now(), level, msg });
+  if (S.events.length > 300) S.events.length = 300;
+  renderEvents();
+}
+function renderEvents() {
+  const el = $("events");
+  if (!S.events.length) { setHtml(el, `<li class="empty">Status changes, restarts and errors appear here.</li>`); return; }
+  setHtml(el, S.events.slice(0, 120).map(e => `<li data-l="${e.level}"><time title="${DTF.full.format(e.t)}">${fmtWhen(e.t)}</time>${ICON[e.level] || ICON.info}<span>${esc(e.msg)}</span></li>`).join(""));
+}
+
+/** True while the URL box holds a different server than the one in use (typed but Enter not pressed). */
+function urlPending() { const v = $("serverInput").value.trim(); return !!v && normalizeUrl(v) !== S.baseUrl; }
+function renderConn() {
+  const el = $("conn"); const c = S.conn;
+  let state = c.state, text = "Not connected", title = "";
+  if (urlPending()) { state = "pending"; text = "Press Enter to connect"; }
+  else if (S.paused) { state = "paused"; text = "Paused"; }
+  else if (c.state === "up") {
+    const ok = c.health.filter(h => h.ok).length;
+    // slow = the last 5 successful checks average above the warning threshold (one slow check doesn't count)
+    const recent = c.health.filter(h => h.ok && Number.isFinite(h.ms)).slice(-5), avg = recent.reduce((a, h) => a + h.ms, 0) / (recent.length || 1);
+    const slow = recent.length >= 3 && avg >= cfg.thresholds.rttWarn;
+    text = slow ? "Slow to respond" : "Connected";
+    if (slow) state = "slow";
+    title = `${slow ? `Average response over the last ${recent.length} checks is ${fmtNum(avg, 0)} ms, above the ${fmtNum(cfg.thresholds.rttWarn, 0)} ms warning. ` : ""}Health checks OK: ${ok} of ${c.health.length} in the last ${fmtSpan(cfg.window)}`;
+  } else if (c.state === "down") text = c.authFailed ? "API key rejected" : "Unreachable";
+  else if (c.state === "connecting") text = "Connecting…";
+  else if (c.state === "loading") text = "Server is loading its model…";
+  el.dataset.state = state; el.title = title;
+  if ($("connText").textContent !== text) $("connText").textContent = text;
+  $("connRtt").textContent = (state === "up" || state === "slow") && Number.isFinite(c.rtt) ? ` · ${fmtNum(c.rtt, 0)} ms` : "";
+}
+
+function renderRail() {
+  const list = $("modelList"), q = $("modelFilter").value.trim().toLowerCase();
+  const loaded = S.models.filter(m => modelStatus(m) === "loaded").length, max = int(S.routerProps?.max_instances);
+  $("railCap").textContent = S.models.length ? `${loaded} loaded${max > 0 ? ` of ${max} max` : ""}` : "";
+  const focusId = list.contains(document.activeElement) ? document.activeElement.dataset?.id : null;
+  setHtml(list, S.models.filter(m => !q || String(m.id).toLowerCase().includes(q)).map(m => {
+    const st = modelStatus(m), p = splitId(m.id);
+    return `<li><button class="model-item" data-id="${esc(m.id)}" data-s="${esc(st)}" aria-current="${m.id === S.selected}">
+      <span class="sdot" data-s="${esc(st)}"></span>
+      <span class="mname" title="${esc(m.id)}">${esc(p.name).replace(/([-_./])/g, "$1<wbr>")}</span>
+      <span class="mstate"></span>
+      <span class="msub"></span>
+    </button></li>`;
+  }).join("") || `<li class="empty">${S.models.length ? "No models match the filter." : S.baseUrl ? "No models reported yet." : "Connect to see models."}</li>`);
+  if (focusId != null && !list.contains(document.activeElement))
+    [...list.querySelectorAll(".model-item")].find(b => b.dataset.id === focusId)?.focus({ preventScroll: true });
+  // state and readings are written into the existing rows, so polling never rebuilds the buttons
+  const byId = new Map(S.models.map(m => [m.id, m]));
+  for (const b of list.querySelectorAll(".model-item")) {
+    const r = railRow(byId.get(b.dataset.id)), ms = b.querySelector(".mstate"), sub = b.querySelector(".msub");
+    if (ms._v !== r.state) { ms._v = r.state; ms.innerHTML = r.state ? `<span>${esc(r.state)}</span>` : ""; ms.dataset.a = r.state === "Idle" ? "idle" : ""; }
+    if (sub._v !== r.html) { sub._v = r.html; sub.innerHTML = r.html; sub.title = r.text.join(" · "); }
+  }
+  const b = S.routerProps?.build_info;
+  $("railFoot").textContent = S.baseUrl ? `${S.mode === "single" ? "Single-model server" : "Router"}${b ? " · build " + b : ""} · Llamascope ${VERSION}` : "Enter a server URL to begin.";
+}
+
+/**
+ * What a sidebar row shows: the state next to the name, and the readings on the line under it.
+ *   Generating       61 tok/s · 1 of 4 busy · 2 waiting   output speed: tokens came out since the last reading
+ *   Reading prompt   1,051 tok/s · 1 of 2 busy            prompt speed: busy, no output yet
+ *   Reading prompt   1 of 2 busy                          the same, while the prompt is still being timed
+ *   Busy             1 of 1 busy                          busy, nothing generated or being read
+ *   Idle             Loaded                               nothing running
+ *   (none)           Not loaded / Sleeping / Loading / …  the router's status for any other model
+ * Quant and org, when the model id has them, come last on the line, so they are cut first.
+ */
+function activity(m) {
+  if (modelStatus(m) !== "loaded" || S.conn.state === "down") return null;
+  const p = S.per[m.id], i = p ? p.series.latest() : -1;
+  if (i < 0) return null;
+  const v = p.series.v, g = v.gen[i], pf = v.prefill[i], b = v.busy[i], c = v.capacity[i], q = v.deferred[i];
+  if (!Number.isFinite(g) && !Number.isFinite(b)) return null;
+  const nb = b > 0 ? b : 0, parts = [];
+  const rate = x => ({ text: `${x >= 10000 ? nf(x / 1000, 1) + "k" : nf(x, x < 10 ? 1 : 0)} tok/s` });
+  const state = g > 0 ? "Generating" : nb && (pf > 0 || v.pfUnknown[i] === 1) ? "Reading prompt" : nb ? "Busy" : "Idle";
+  if (state === "Generating") parts.push(rate(g)); else if (pf > 0 && state === "Reading prompt") parts.push(rate(pf));
+  // with speculative decoding, the mean accepted length takes the busy slots' place (until it is known, slots show)
+  const mal = p.specNow && specTypes(m.id) ? p.specNow.len : NaN;
+  if (nb && Number.isFinite(mal)) parts.push({ text: `${nfx(mal, 1)} tok/step`, title: `mean accepted length ${nfx(mal, 2)} tokens per step` });
+  else if (nb) parts.push({ text: `${nf(nb, 0)}${c > 0 ? ` of ${nf(c, 0)}` : ""} busy` });
+  if (q > 0) parts.push({ text: `${nf(q, 0)} waiting` });
+  return { state, parts };
+}
+/** A sidebar row: its state, the line under the name as markup (html) and as plain words (text, for the tooltip). */
+function railRow(m) {
+  const a = activity(m), id = splitId(m?.id), st = modelStatus(m), live = !!a?.parts.length;
+  const items = [...(live ? a.parts : [{ text: statusLabel(st) }]), ...[id.quant, id.org].filter(Boolean).map(text => ({ text }))];
+  return { state: a ? a.state : "",
+    html: items.map((x, k) => (k === 0 && live ? `<b>${esc(x.text)}</b>` : esc(x.text))).join('<span class="sep" aria-hidden="true">·</span>'),
+    text: items.map(x => x.title || x.text) };
+}
+/**
+ * Draft length: draft tokens per verification step, from the drafting itself (drafted ÷ steps), else the launch
+ * arguments; NaN if unknown. Not the per-position counter's size: llama.cpp sizes that by the largest possible
+ * draft of any configured method (64 is common), not by the drafts actually made.
+ */
+function draftLength(id) {
+  const n = S.per[id]?.specLast?.drafted;
+  if (n > 0) return n;
+  const m = modelById(id);
+  for (const f of ["--spec-draft-n-max", "--draft-max", "--draft-n", "--draft"]) { const v = int(argValue(m, f)); if (v > 0) return v; }
+  return NaN;
+}
+const DRAFT_MODEL_ARGS = ["--spec-draft-model", "-md", "--model-draft", "--spec-draft-hf", "-hfd", "-hfrd", "--hf-repo-draft"];
+/**
+ * The speculative decoding a model runs ("draft-mtp", "ngram-simple,draft-mtp", "draft model", "on"), or "" when off.
+ * llama.cpp's /props can't tell: it fills those settings from the sampling defaults only, so it always says
+ * "none". The evidence, in order: the launch arguments (known as soon as the model loads), the slots
+ * (`speculative`, and each request's own "speculative.types"), the draft counters, and /props last in
+ * case a later build fixes it.
+ */
+function specTypes(id) {
+  const m = modelById(id), p = S.per[id];
+  const named = v => typeof v === "string" && v.trim() && v.trim() !== "none" ? v.trim() : "";
+  const t = named(argValue(m, "--spec-type"));
+  if (t) return t;
+  if (DRAFT_MODEL_ARGS.some(f => argValue(m, f))) return "draft model";
+  for (const sl of arr(p?.slots)) {
+    const st = named(sl?.params?.["speculative.types"]);
+    if (st) return st;
+    if (sl?.speculative === true) return "on";
+  }
+  if (p?.specLast || p?.metrics?.spec_decode_num_drafts_total > 0) return "on";
+  return named(p?.props?.default_generation_settings?.params?.["speculative.types"]);
+}
+
+function renderHero() {
+  const m = selectedModel(), chips = $("heroChips"), actions = $("heroActions");
+  if (!m) {
+    $("heroOrg").textContent = S.baseUrl || "llama.cpp";
+    setHtml("heroTitle", esc(S.baseUrl ? (S.conn.state === "down" ? "Server unreachable" : "Waiting for models") : "Connect to a llama.cpp server"));
+    setHtml(chips, ""); setHtml(actions, ""); return;
+  }
+  const p = splitId(m.id), props = S.per[m.id]?.props, st = modelStatus(m);
+  $("heroOrg").textContent = p.org || (S.mode === "single" ? "single-model server" : "");
+  setHtml("heroTitle", `${esc(p.name)}${p.quant ? ` <span class="quant">${esc(p.quant)}</span>` : ""}`);
+  const c = [];
+  c.push(`<span class="chip"><span class="sdot" data-s="${esc(st)}"></span><b>${esc(statusLabel(st))}</b></span>`);
+  const slots = int(props?.total_slots), nctx = int(props?.default_generation_settings?.n_ctx), train = int(m.context_length);
+  if (slots > 0) c.push(`<span class="chip"><b class="num">${fmtNum(slots, 0)}</b> slots</span>`);
+  if (nctx > 0) c.push(`<span class="chip"><b class="num">${fmtNum(nctx)}</b> context per slot</span>`);
+  if (train > 0) c.push(`<span class="chip"><b class="num">${fmtNum(train)}</b> trained context</span>`);
+  const mods = arr(m.architecture?.input_modalities).filter(x => x !== "text");
+  if (mods.length) c.push(`<span class="chip">Input: <b>${esc(["text", ...mods].join(", "))}</b></span>`);
+  const outs = arr(m.architecture?.output_modalities).filter(x => x !== "text");
+  if (outs.length) c.push(`<span class="chip">Output: <b>${esc(outs.join(", "))}</b></span>`);
+  setHtml(chips, c.join(""));
+  const busy = S.busyAct?.id === m.id ? S.busyAct.act : null;
+  const action = (act, label, busyLabel) => (busy === act
+    ? `<button class="btn" data-act="${act}" aria-disabled="true" aria-busy="true">${busyLabel}</button>`
+    : `<button class="btn" data-act="${act}">${label}</button>`);
+  const hadFocus = actions.contains(document.activeElement);
+  if (S.mode !== "router") setHtml(actions, "");
+  else if (["unloaded", "failed", "downloaded"].includes(st)) setHtml(actions, action("load", "Load model", "Loading…"));
+  else if (st === "loaded" || st === "sleeping") setHtml(actions, action("unload", "Unload", "Unloading…"));
+  else setHtml(actions, "");
+  if (hadFocus && !actions.contains(document.activeElement)) actions.querySelector("button")?.focus({ preventScroll: true });
+}
+
+function renderNotices() {
+  const out = [];
+  const n = (level, title, body) => out.push(`<div class="notice" data-level="${level}">${ICON[level] || ICON.info}<div><h3>${title}</h3><p>${body}</p></div></div>`);
+  const c = S.conn;
+  if (S.baseUrl && c.state === "down") {
+    if (c.authFailed) n("critical", "The server rejected the API key", "Open Settings and enter the key the server was started with (<code>--api-key</code>).");
+    else n("critical", `Can't reach ${esc(S.baseUrl)}`, `The last request failed (${esc(c.lastError)}). Check that llama-server is running and listens on a reachable address (<code>--host 0.0.0.0</code>), that <code>--cors-origins</code> allows this page, and that an https page isn't calling an http server. Retrying every ${fmtSpan(cfg.interval / 1000)}.`);
+  }
+  const m = selectedModel();
+  if (m && c.state === "up") {
+    const st = modelStatus(m), caps = S.per[m.id]?.caps || {};
+    if (st === "unloaded" || st === "downloaded") n("info", "This model isn't loaded", "Llamascope never loads models on its own. Load it here, or send it a request.");
+    if (st === "failed") n("critical", "This model failed to load", `The instance exited with code ${esc(m.status?.exit_code ?? "?")}. Check the router's log for the reason.`);
+    if (st === "loading") n("info", "Loading model", "Metrics start when the instance is ready.");
+    if (st === "sleeping") n("info", "Model is asleep", "It is idle and freed its memory. It wakes on the next request. The charts resume then.");
+    if (caps.metrics === false) n("warning", "Metrics are turned off for this model", "Start the server with <code>--metrics</code> (in router mode, start the router with it, or set <code>metrics = true</code> in the model's preset). Until then only slot detail is shown.");
+    if (caps.slots === false) n("warning", "Slot detail is turned off", "The server was started with <code>--no-slots</code>. Remove it to see per-slot progress.");
+  }
+  setHtml("notices", out.join(""));
+}
+
+function kpi(label, value, unit, sub, status) {
+  return `<div class="kpi"><div class="k-head"><span class="k-label">${label}</span>${statusHtml(status)}</div>
+    <div class="k-value">${value}${unit ? `<span class="k-unit">${unit}</span>` : ""}</div><div class="k-sub" title="${esc(sub.replace(/<[^>]+>/g, ""))}">${sub}</div></div>`;
+}
+function renderKpis() {
+  const p = selectedState(), s = p?.series ?? NO_SERIES, vr = viewRange(), now = s.latest() >= 0;
+  const cur = f => s.current(f); // latest poll only, so a gap shows as a dash
+  const st = f => s.stats(f, vr.t0, vr.t1);
+  const win = vr.live ? fmtSpan(cfg.window) : "the zoomed range";
+  const cap = int(p?.props?.total_slots);
+  const gen = cur("gen"), g = st("gen");
+  const pre = cur("prefill"), ps = p?.prefillSpeed;
+  const tpot = cur("tpot");
+  const busy = cur("busy"), deferred = cur("deferred"), dq = st("deferred");
+  // cache reuse: the last 2 min when live (with the latest reading, like every tile); when zoomed, the range's own prompts
+  const ct = !vr.live ? { cached: st("pCached").sum, processed: st("pTok").sum } : now ? p.cacheTotals : null;
+  const total = ct ? ct.cached + ct.processed : 0;
+  const cache = vr.live ? cur("cache") : total > 0 ? ct.cached / total : NaN;
+  const cacheSub = vr.live && !now ? "no data"
+    : total > 0 ? `<b>${fmtNum(ct.cached, 0)}</b> of <b>${fmtNum(total, 0)}</b> tokens ${vr.live ? "(2 min)" : "over the zoomed range"}`
+    : `no prompts ${vr.live ? "in 2 min" : "in the zoomed range"}`;
+  const tiles = [
+    kpi("Generation", fmtNum(gen), "tok/s", `avg <b>${fmtNum(g.avg)}</b>  peak <b>${fmtNum(g.max)}</b> over ${win}`),
+    kpi("Prompt processing", fmtNum(pre), "tok/s", Number.isFinite(ps) ? `about <b>${fmtDur(1000 / ps)}</b> per 1k tokens` : "waiting for a prompt"),
+    kpi("Time per token", Number.isFinite(tpot) ? fmtNum(tpot, 0) : "—", "ms", Number.isFinite(p?.decodeSpeed) ? (Number.isFinite(tpot) ? `<b>${fmtNum(p.decodeSpeed)}</b> tok/s per request` : `last request ran at <b>${fmtNum(p.decodeSpeed)}</b> tok/s`) : "shows while generating", statusOf("tpot", tpot)),
+    kpi("Busy slots", Number.isFinite(busy) ? `${fmtNum(busy, 0)}<span class="k-unit">of ${Number.isFinite(cap) ? fmtNum(cap, 0) : "?"}</span>` : "—", "", now && Number.isFinite(p.batch) ? `<b>${fmtNum(p.batch, 2)}</b> batched per decode step` : `avg <b>${fmtNum(st("busy").avg, 2)}</b> over ${win}`, statusOf("busy", busy, cap)),
+    kpi("Waiting requests", Number.isFinite(deferred) ? fmtNum(deferred, 0) : "—", "", `peak <b>${fmtNum(dq.max, 0)}</b> over ${win}`, statusOf("queue", deferred, cap)),
+    kpi("Prompt cache reuse", Number.isFinite(cache) ? Math.round(cache * 100) : "—", Number.isFinite(cache) ? "%" : "", cacheSub),
+  ];
+  setHtml("kpis", tiles.join(""));
+}
+
+function legend(el, items) {
+  // v is markup for the current value; a missing value is passed as { none: "word" } and shown muted
+  setHtml(el, items.map(([color, label, v, dash]) => `<span>${dash ? '<i class="dash"></i>' : color ? `<i style="background:var(${color})"></i>` : ""}${label}${v === undefined ? "" : v && v.none ? ` <span class="faint">${v.none}</span>` : ` <b>${v}</b>`}</span>`).join(""));
+}
+function renderLegends() {
+  const p = selectedState(), s = p?.series ?? NO_SERIES, cap = int(p?.props?.total_slots);
+  const L = f => s.current(f); // latest poll only, like the tiles
+  const val = (f, fmt, none = "no data") => (Number.isFinite(L(f)) ? fmt(L(f)) : { none });
+  legend("lg-gen", [["--s-gen", "", val("gen", v => fmtNum(v) + " tok/s")]]);
+  legend("lg-prefill", [["--s-prefill", "", val("prefill", v => fmtNum(v) + " tok/s")]]);
+  const specNone = !Number.isFinite(L("busy")) ? "no data" : L("busy") > 0 || L("gen") > 0 ? "pending" : "idle";
+  legend("lg-spec", [["--s-busy", "Tokens per step", val("specLen", v => nfx(v, 2), specNone)],
+    [null, "Most possible", val("specMax", v => nfx(v, 2), Number.isFinite(L("specLen")) ? "pending" : specNone), true]]);
+  legend("lg-conc", [["--s-busy", "Busy", val("busy", v => fmtNum(v, 0))], ["--s-deferred", "Waiting", val("deferred", v => fmtNum(v, 0))], [null, "Slots", Number.isFinite(cap) ? fmtNum(cap, 0) : { none: "unknown" }, true]]);
+  // no time per token while nothing is generating: say "idle" when the model is up, "no data" otherwise
+  legend("lg-tpot", [["--s-tpot", "", val("tpot", v => fmtNum(v, 0) + " ms", Number.isFinite(L("busy")) ? "idle" : "no data")]]);
+}
+
+/**
+ * What the per-position counters say. pos[i] is the share of draft steps that accepted at least i + 1 drafts (a step's
+ * accepted drafts are always a prefix of its draft), so acceptance given the position before was accepted is
+ * pos[i] ÷ pos[i − 1], and the share of steps that accepted exactly j drafts is pos[j − 1] − pos[j] (with 1 for j = 0).
+ * Only positions that matter are kept: up to the last at 2% or more, at most 6 (llama.cpp reports many more than are
+ * drafted). The last histogram bucket holds every step that accepted that many or more.
+ */
+function specShape(pos) {
+  let last = 0; pos.forEach((x, i) => { if (x >= 0.02) last = i; });
+  const shown = pos.slice(0, Math.min(last + 1, 6)), rest = pos.slice(shown.length), n = shown.length;
+  const given = shown.map((x, i) => (i === 0 ? x : shown[i - 1] > 0 ? x / shown[i - 1] : NaN));
+  const perStep = [...shown.map((x, i) => Math.max(0, (i === 0 ? 1 : shown[i - 1]) - x)), Math.max(0, shown[n - 1])];
+  return { shown, rest, given, perStep, more: rest.some(x => x > 0) };
+}
+function renderSpec() {
+  const p = selectedState(), on = !!(p && specTypes(S.selected));
+  $("specPanel").hidden = !on;
+  if (!on) return;
+  const sl = p.specLast, now = p.specNow, k = draftLength(S.selected), pc = x => Math.max(0, Math.min(100, Math.round(x * 100)));
+  if (!now) { setHtml("specPos", `<div class="spec-head"><h3>Average per step</h3><div class="head"><b>—</b> tok/step</div><div class="note">Shows while the model generates.</div></div>`); return; }
+  // beside the chart, under "Average per step" (shown while empty too, so nothing jumps): tokens per step leads (live
+  // while requests generate, exact from finished requests, otherwise the last value), then what the drafting cost:
+  // acceptance, and drafted tokens thrown away per step
+  const sub = [k > 0 ? `of ${nfx(k + 1, 2)} possible` : "", now.live ? "live estimate" : `requests finished at ${fmtClock(now.t, true)}`];
+  let head = `<div class="head"><b>${nfx(now.len, 2)}</b> tok/step</div>
+    <div>${sub.filter(Boolean).join(" · ")}</div>`;
+  if (sl && Number.isFinite(sl.acc)) {
+    const accepted = sl.len - 1, wasted = Math.max(0, sl.drafted - accepted);
+    head += `<div class="acc"><b>${pc(sl.acc)}%</b> of drafted tokens accepted</div>
+      <div class="acc" title="Per verification step: ${nfx(sl.drafted, 2)} tokens drafted, ${nfx(accepted, 2)} accepted, ${nfx(wasted, 2)} checked and thrown away"><b>${nfx(wasted, 2)}</b> wasted per step <span class="faint">(${nfx(accepted, 2)} of ${nfx(sl.drafted, 2)} accepted)</span></div>`;
+  } else head += `<div class="acc">Acceptance shows after a request finishes.</div>`;
+  head = `<div class="spec-head"><h3>Average per step</h3>${head}</div>`;
+  if (!sl) { setHtml("specPos", head); return; }
+  if (!sl.pos.length) { setHtml("specPos", head + `<div class="spec-dist"><div class="note">This server doesn't report acceptance by position.</div></div>`); return; }
+  // under the chart: acceptance by position (of all steps, and given the position before was accepted), and how many
+  // drafts each step accepted, which an average hides (steps tend to accept all or none)
+  const { shown, rest, given, perStep, more } = specShape(sl.pos), n = shown.length;
+  const ord = i => i + (i % 100 >= 11 && i % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][i % 10] || "th");
+  const byPos = `<div><h3>Accepted by position</h3>
+    <div class="pos-cols"><span></span><span></span><span title="Share of draft steps that accepted this position">steps</span><span title="Share accepted when the position before it was accepted (tunes --spec-draft-n-max)">if prev.</span></div>
+    <ol>${shown.map((x, i) => `<li><span>${ord(i + 1)}</span><span class="bar"><i style="width:${pc(x)}%"></i></span><b>${pc(x)}%</b><span class="cond">${Number.isFinite(given[i]) ? pc(given[i]) + "%" : "—"}</span></li>`).join("")}</ol>
+    ${rest.length ? `<div class="note">+${rest.length} more, ${Math.max(...rest) < 0.02 ? "each under 2%" : `at most ${pc(Math.max(...rest))}%`}</div>` : ""}</div>`;
+  const top = Math.max(...perStep) || 1;
+  const perStepHtml = `<div><h3>Accepted drafts per step</h3><div class="hist">${perStep.map((x, j) => {
+      const label = j < n || !more ? String(j) : `${n}+`, what = j < n || !more ? `${j} draft${j === 1 ? "" : "s"}` : `${n} or more drafts`;
+      return `<div title="${pc(x)}% of draft steps accepted ${what}"><b>${pc(x)}%</b><i style="height:${(x / top) * 64}px"></i><span>${label}</span></div>`; }).join("")}</div>
+    <div class="note">Share of draft steps</div></div>`;
+  setHtml("specPos", head + `<div class="spec-dist">${byPos}${perStepHtml}</div>`);
+}
+
+function renderSlots() {
+  const p = selectedState(), m = selectedModel(), el = $("slots"), note = $("slotsNote"), st = modelStatus(m);
+  const empty = text => { setHtml(el, `<div class="empty">${text}</div>`); note.textContent = ""; };
+  if (S.conn.state !== "up") return empty(!S.baseUrl ? "Connect to see slots." : S.conn.state === "down" ? "Server unreachable, so slot state is unknown."
+    : S.conn.state === "loading" ? "The server is loading its model." : "Connecting…");
+  if (st === "sleeping") return empty("The model is asleep. Slot detail returns when it wakes.");
+  if (!m || st !== "loaded") return empty("Slot detail appears when the model is loaded.");
+  let slots = p?.slots;
+  const nSlots = Math.min(int(p?.props?.total_slots) || 0, 512), nctx = int(p?.props?.default_generation_settings?.n_ctx);
+  if (!slots && nSlots) slots = Array.from({ length: nSlots }, (_, i) => ({ id: i, n_ctx: nctx, is_processing: false }));
+  if (!slots) return empty(p?.caps.slots === false ? "Slot detail is turned off on this server." : "Waiting for slot information…");
+  // trust a recent /metrics reading over an older /slots read: if nothing is processing now, every slot is idle
+  const lastBusy = p.series.current("busy");
+  const stale = p.caps.metrics === true && Number.isFinite(lastBusy) && !(lastBusy > 0);
+  const rows = slots.map(s => {
+    const ctx = int(s.n_ctx) || nctx || 1;
+    const nt = s.next_token?.[0] || {};
+    const cached = int(s.n_prompt_tokens_cache) || 0, proc = int(s.n_prompt_tokens_processed) || 0, total = int(s.n_prompt_tokens) || 0;
+    const gen = Math.max(0, total - cached - proc);
+    const processing = s.is_processing && !stale;
+    const phase = !processing ? "idle" : (nt.n_decoded || 0) > 0 ? "gen" : "prefill";
+    const remain = processing && int(nt.n_remain) > 0 ? int(nt.n_remain) : 0;
+    const pct = v => Math.max(0, Math.min(100, (v / ctx) * 100));
+    let x = 0; const seg = (cls, v) => { const w = pct(v); const h = w > 0 ? `<span class="seg ${cls}" style="left:${x}%;width:${Math.min(w, 100 - x)}%"></span>` : ""; x = Math.min(100, x + w); return h; };
+    const track = seg("cached", cached) + seg("proc", proc) + seg("gen", gen) + seg("budget", remain);
+    const speed = phase === "gen" ? p.slotSpeeds[s.id] : phase === "prefill" ? p.slotPrefill[s.id] : NaN;
+    const label = phase === "gen" ? "Generating" : phase === "prefill" ? "Reading prompt" : "Idle";
+    return `<div class="lane" data-phase="${phase}">
+      <span class="sid">#${esc(s.id)}</span>
+      <span class="state"><i></i>${label}</span>
+      <div class="track" title="${fmtNum(total, 0)} of ${fmtNum(ctx, 0)} tokens in context: ${fmtNum(cached, 0)} from cache, ${fmtNum(proc, 0)} processed, ${fmtNum(gen, 0)} generated${remain ? `, up to ${fmtNum(remain, 0)} more` : ""}">${track}</div>
+      <span class="r"><b>${fmtNum(total, 0)}</b> / ${fmtNum(ctx, 0)}</span>
+      <span class="r">${Number.isFinite(speed) ? `<b>${fmtNum(speed)}</b> tok/s` : phase !== "idle" ? "…" : "—"}</span>
+      <span class="r task faint">${s.id_task !== undefined ? "task " + esc(s.id_task) : ""}</span>
+    </div>`;
+  });
+  setHtml(el, `<div class="lane head"><span>Slot</span><span>State</span><span>Context window</span><span class="r">Tokens in context</span><span class="r">Speed</span><span class="r task">Last task</span></div>` + rows.join(""));
+  note.textContent = p.caps.slots === false ? "" : cfg.slotsWhenBusy
+    ? "Slot detail refreshes only while the model is busy, so an idle model can still go to sleep. Idle slots show their last request."
+    : "Slot detail refreshes on every update. This keeps the model from going to sleep.";
+}
+
+function renderDetails() {
+  const m = selectedModel(), el = $("details");
+  if (!m) { setHtml(el, `<div class="empty">Select a model.</div>`); $("detailsHint").textContent = ""; return; }
+  const p = S.per[m.id], props = p?.props || {}, met = p?.metrics || {}, meta = m.meta || {};
+  const rows = [];
+  const add = (k, v) => { if (v !== undefined && v !== null && v !== "") rows.push(`<dt>${k}</dt><dd>${v}</dd>`); };
+  add("Model ID", `<code>${esc(m.id)}</code>`);
+  if (arr(m.aliases).length) add("Aliases", esc(arr(m.aliases).join(", ")));
+  const file = props.model_path || m.path;
+  if (file) add("File", `<code>${esc(file)}</code>`);
+  if (int(meta.n_params) > 0) add("Parameters", fmtNum(int(meta.n_params)));
+  if (int(meta.size) > 0) add("Size on disk", fmtBytes(int(meta.size)));
+  const slots = int(props.total_slots), nctx = int(props.default_generation_settings?.n_ctx);
+  if (slots > 0) add("Slots", `${fmtNum(slots, 0)} × ${fmtNum(nctx, 0)} tokens`);
+  if (met.n_tokens_max > 0) add("Longest sequence", `${fmtNum(met.n_tokens_max, 0)} tokens${nctx > 0 ? ` (${Math.round((met.n_tokens_max / nctx) * 100)}% of a slot)` : ""}`);
+  if (Number.isFinite(met.tokens_predicted_total)) add("Since start", `${fmtNum(met.prompt_tokens_total + (met.prompt_tokens_cached_total || 0), 0)} prompt tokens read, ${fmtNum(met.tokens_predicted_total, 0)} generated`);
+  const spec = specTypes(m.id);
+  if (spec) add("Speculative decoding", esc(spec));
+  const sl = p?.specLast, when = sl ? ` (requests finished at ${fmtClock(sl.t, true)})` : "";
+  if (sl && Number.isFinite(sl.acc)) add("Draft acceptance", `${Math.round(sl.acc * 100)}% of drafted tokens accepted${when}`);
+  if (sl) add("Mean accepted length", `${nfx(sl.len, 2)} tokens per verification step${when}`);
+  if (m.source) add("Source", esc(m.source));
+  add("Build", esc(props.build_info || S.routerProps?.build_info || ""));
+  let html = `<dl class="dl">${rows.join("")}</dl>`;
+
+  // memory per device: weights, KV cache and compute buffers, against the device's total when it has one
+  const eff = m.memory?.effective || m.memory?.max, n = v => Math.max(0, int(v) || 0);
+  const devs = arr(eff?.devices).filter(d => d && typeof d === "object").map(d => {
+    const parts = [[n(d.model), "--m-weights"], [n(d.context), "--m-context"], [n(d.compute), "--m-compute"]];
+    return { name: d.name, total: n(d.total), parts, used: parts.reduce((a, [v]) => a + v, 0) };
+  });
+  if (devs.length) {
+    html += `<div class="subhead">Memory${m.memory?.effective ? "" : " (estimate at full context)"}</div>
+      <div class="legend mem-legend"><span><i style="background:var(--m-weights)"></i>Weights</span><span><i style="background:var(--m-context)"></i>KV cache</span><span><i style="background:var(--m-compute)"></i>Compute buffers</span></div><div class="mem">`;
+    const scale = Math.max(...devs.map(d => Math.max(d.total, d.used)));
+    for (const d of devs) {
+      const denom = d.total || scale || 1;
+      const bar = d.parts.map(([v, c]) => (v > 0 ? `<span title="${fmtBytes(v)}" style="width:${(v / denom) * 100}%;background:var(${c})"></span>` : "")).join("");
+      html += `<div class="mem-row"><span class="muted">${esc(d.name)}</span><div class="mem-bar">${bar}</div>
+        <span class="num">${fmtBytes(d.used)}${d.total ? ` <span class="faint">of ${fmtBytes(d.total)}</span>` : ""}</span></div>`;
+    }
+    html += `</div>`;
+  }
+  const args = arr(m.status?.args);
+  if (args.length) html += `<div class="subhead">Launch arguments</div><div class="args">${args.map(a => `<code>${esc(a)}</code>`).join("")}</div>`;
+  setHtml(el, html);
+  $("detailsHint").textContent = S.mode === "router" ? "From /models and /props" : "";
+}
+
+function renderZoom() {
+  const r = viewRange(), bar = document.querySelector(".zoombar");
+  bar.dataset.live = String(r.live);
+  setHtml("zoomRange", r.live ? `Live <span class="faint">last ${fmtSpan(cfg.window)}</span>`
+    : `${fmtDay(r.t0)}${fmtClock(r.t0, true)} to ${fmtDay(r.t1)}${fmtClock(r.t1, true)} <span class="faint">${fmtSpan(Math.round((r.t1 - r.t0) / 1000))}</span>`);
+  $("zoomIn").disabled = !r.live ? r.t1 - r.t0 <= minSpanMs() + 1 : cfg.window === WINDOWS[0];
+  $("zoomOut").disabled = r.live && cfg.window === WINDOWS[WINDOWS.length - 1];
+}
+/** Each part of the page renders on its own: an error in one (say, an unexpected field type from the server)
+    is reported once and never stops the others, or polling. */
+const renderFailed = new Set();
+function guard(name, fn) {
+  try { fn(); renderFailed.delete(name); }
+  catch (e) {
+    console.error(`Llamascope: ${name} failed`, e);
+    if (!renderFailed.has(name)) { renderFailed.add(name); logEvent("warning", `Part of the page (${name}) couldn't be drawn: ${e.message}. The server may have sent an unexpected format.`); }
+  }
+}
+function renderAll() {
+  if (document.hidden) { S.dirty = true; return; } // collecting goes on; drawing waits until the tab is seen
+  S.dirty = false;
+  for (const [name, fn] of [["time range", renderZoom], ["status", renderConn], ["model list", renderRail], ["header", renderHero], ["notices", renderNotices],
+    ["tiles", renderKpis], ["legends", renderLegends], ["speculative decoding", renderSpec], ["slots", renderSlots], ["model details", renderDetails]]) guard(name, fn);
+  drawCharts();
+}
+
+/* ═════════════════════════ §8 polling loop & wiring ═════════════════════════ */
+/** Router or single-model server, from /props. Returns the reply, so the caller can tell why it failed. */
+async function detectMode(gen) {
+  const r = await api("/props", { gen });
+  if (!r.ok) return r;
+  S.routerProps = r.data && typeof r.data === "object" ? r.data : {};
+  S.mode = S.routerProps.role === "router" ? "router" : "single";
+  logEvent("info", `Connected to ${S.baseUrl} (${S.mode === "router" ? "router mode" : "single-model server"}${S.routerProps.build_info ? ", build " + S.routerProps.build_info : ""}).`);
+  return r;
+}
+
+function updateModels(list) {
+  const prev = new Map(S.models.map(m => [m.id, modelStatus(m)]));
+  // an entry without a usable id can't be shown or read; one bad entry must not stop the others
+  S.models = list.filter(m => typeof m?.id === "string" && m.id);
+  const now = Date.now();
+  for (const m of S.models) {
+    const st = modelStatus(m), was = prev.get(m.id), p = S.per[m.id];
+    prev.delete(m.id);
+    noteSleep(m.id, st === "sleeping", now);
+    if (p) {
+      const port = isRunning(m) ? instancePort(m) : null;
+      if (was && was !== st) breakLine(p, now); // a new instance, or none
+      else if (port && p.port && port !== p.port) newInstance(p, `new process on port ${port}`, now);
+      p.port = port;
+    }
+    if (was && was !== st) logEvent(st === "loaded" ? "good" : st === "failed" ? "critical" : "info", `${shortName(m.id)}: ${statusLabel(was)} → ${statusLabel(st)}.`);
+  }
+  for (const id of prev.keys()) logEvent("info", `${shortName(id)} was removed from the server.`);
+  // selection: keep the user's pick; otherwise follow the first loaded model
+  const cur = selectedModel();
+  if (!cur) { S.selected = null; S.userPicked = false; }
+  if (!S.userPicked && (!cur || !isRunning(cur))) {
+    const pick = S.models.find(m => modelStatus(m) === "loaded") || S.models.find(isRunning) || S.models.find(m => modelStatus(m) === "loading") || S.models[0];
+    if (pick && pick.id !== S.selected) selectModel(pick.id, false);
+  }
+}
+
+/** Selection only decides what is drawn: every loaded model is collected anyway, so nothing is fetched here. */
+function selectModel(id, byUser = true) {
+  S.selected = id; if (byUser) S.userPicked = true;
+  // only the user's own pick goes in the link: an automatic one must keep following the first loaded model after a reload
+  if (byUser) setUrlParams({ model: id }); else setUrlParams({}, ["model"]);
+  renderAll();
+}
+
+async function pollModel(m, gen) {
+  const p = per(m.id), q = mq(m.id), epoch = p.epoch;
+  // A reply that comes back after a reconnect, or after this model's readings started over (a restart, a status
+  // change, a lost connection), may describe the process before: it must not become the new one's first reading.
+  const gone = () => gen !== S.gen || p.epoch !== epoch;
+  if (!p.props || Date.now() - p.propsAt > PROPS_REFRESH_MS) {
+    const r = await api("/props" + q, { gen });
+    if (gone()) return;
+    if (r.ok && r.data && typeof r.data === "object") { p.props = r.data; p.propsAt = Date.now(); }
+  }
+  const t = Date.now(); // the reading's time: rates divide by the time between readings, so not before a slow /props
+  let met = null;
+  if (p.caps.metrics !== false) {
+    const r = await api("/metrics" + q, { text: true, gen });
+    if (gone()) return;
+    if (r.ok) { p.caps.metrics = true; met = p.metrics = parseProm(r.data); }
+    else if (r.status === 501) { p.caps.metrics = false; logEvent("warning", `${shortName(m.id)}: /metrics is turned off (start with --metrics).`); }
+    else return; // no reading this time (timed out, or an error): nothing to record, and no reason to read /slots
+  }
+  // /slots wakes a sleeping instance and resets its idle timer, so with metrics it is read only while the model is
+  // busy, plus once on the first idle poll to capture each slot's final counts. Without metrics it is the only source.
+  const busy = met ? met.requests_processing > 0 || met.requests_deferred > 0 : true;
+  const asleep = p.props?.is_sleeping === true && !busy;
+  const wantSlots = p.caps.slots !== false && !asleep && (!cfg.slotsWhenBusy || busy || p.wasBusy);
+  p.wasBusy = busy;
+  let si = null;
+  if (wantSlots) {
+    // stamped when asked, like /metrics: a reply handled late (a busy page) must not shorten the next interval
+    const ts = Date.now(), r = await api("/slots" + q, { gen });
+    if (gone()) return;
+    if (r.ok && Array.isArray(r.data)) { p.caps.slots = true; p.slots = r.data.filter(s => s && typeof s === "object"); si = slotRates(p, p.slots, ts); }
+    else if (r.status === 501) p.caps.slots = false;
+  } else if (!busy) {
+    p.slotSpeeds = {}; p.slotPrefill = {}; p.lastIdleT = t;
+    si = IDLE_SLOTS;
+  }
+  if (met) {
+    const row = derive(p, met, t, si);
+    row.rtt = S.conn.rtt;
+    p.series.push(t, row);
+  } else if (si) { // metrics turned off: what the slots show
+    p.series.push(t, { gen: si.genRate, prefill: si.prefillRate || 0, busy: p.slots.filter(s => s.is_processing).length,
+      capacity: int(p.props?.total_slots), tpot: si.decodeSpeed > 0 ? 1000 / si.decodeSpeed : NaN, rtt: S.conn.rtt });
+  }
+}
+
+async function tick() {
+  if (S.ticking || !S.baseUrl) return;
+  S.ticking = true; S.tickStart = Date.now(); const gen = S.gen, c = S.conn;
+  try {
+    const h = await api("/health", { timeout: 5000, gen });
+    if (gen !== S.gen) return;
+    // 503: a single-model server loading its model (at start, or a restart later). It answers nothing else then.
+    const loading = h.status === 503, ok = h.ok || loading, now = Date.now();
+    c.health.push({ t: now, ok, ms: h.ms });
+    while (c.health[0].t < now - cfg.window * 1000) c.health.shift();
+    if (!ok) {
+      if (c.state !== "down") {
+        logEvent("critical", `${c.state === "connecting" ? "Can't reach" : "Lost connection to"} ${S.baseUrl} (${h.error}).`);
+        // every model's readings stop here: break each line once, and start over when the server is back (it may come
+        // back as a new process: nothing learned from the old one may carry over)
+        closeSleep(now);
+        for (const p of Object.values(S.per)) breakLine(p, now);
+      }
+      c.state = "down"; c.lastError = h.error;
+      return;
+    }
+    c.rtt = h.ms;
+    const reconnected = () => { if (c.state === "down") logEvent("good", `Reconnected to ${S.baseUrl}.`); };
+    if (loading) {
+      reconnected();
+      // a server that was answering and now loads its model is a new process: nothing carries over
+      if (c.state === "up") for (const p of Object.values(S.per)) newInstance(p, "the server is loading it again", now);
+      c.state = "loading"; return;
+    }
+    if (!S.mode) {
+      const r = await detectMode(gen);
+      if (gen !== S.gen) return;
+      if (!r.ok) {
+        c.authFailed = r.status === 401;
+        c.state = r.status === 503 ? "loading" : "down";
+        c.lastError = c.authFailed ? "API key rejected" : `unexpected /props response: ${r.error}`;
+        return;
+      }
+    }
+    const askedAt = Date.now(), ms = await api("/models", { gen });
+    if (gen !== S.gen) return;
+    if (ms.status === 401) { c.authFailed = true; c.state = "down"; c.lastError = "API key rejected"; return; }
+    reconnected(); c.state = "up"; c.authFailed = false;
+    if (ms.ok && Array.isArray(ms.data?.data)) {
+      updateModels(ms.data.data);
+      if (S.busyAct?.doneAt && askedAt >= S.busyAct.doneAt) S.busyAct = null; // this list already shows the load or unload
+    }
+    else if (ms.ok) logEvent("warning", "The server's /models reply isn't a model list. Is this a llama.cpp server?");
+    // Every loaded model, whichever one is on screen. Sleeping, loading and unloaded models are left alone: nothing
+    // to read, and a read must never wake or load a model. A model whose last poll is still waiting is skipped, never
+    // asked twice. The tick waits for the others only up to a deadline, so one hung instance can't stall everyone
+    // else's history; its poll finishes (or times out) on its own.
+    const live = S.models.filter(x => modelStatus(x) === "loaded");
+    const polls = live.filter(x => !per(x.id).inflight).map(x => {
+      const p = per(x.id); p.inflight = true; p.inflightSince = Date.now();
+      return pollModel(x, gen).catch(e => {
+        console.error("Llamascope: poll failed for", x.id, e);
+        logEvent("warning", `${shortName(x.id)}: a poll failed (${e.message}). Retrying.`);
+      }).finally(() => { p.inflight = false; });
+    });
+    let deadline;
+    await Promise.race([Promise.all(polls), new Promise(r => { deadline = later(r, cfg.interval); })]);
+    cancel(deadline);
+    if (gen !== S.gen) return;
+    for (const x of live) if (S.per[x.id].inflight && Date.now() - S.per[x.id].inflightSince > 5000)
+      logEvent("warning", `${shortName(x.id)} is slow to answer; the other models are still read on time.`);
+  } catch (e) {
+    console.error("Llamascope: poll failed", e);
+    logEvent("warning", `A poll failed: ${e.message}. Retrying.`);
+  } finally {
+    if (gen === S.gen) {
+      S.ticking = false;
+      // schedule first: nothing in rendering may stop the next poll
+      if (S.kickPending && canPoll()) { S.kickPending = false; cancel(S.timer); S.timer = later(tick, 0); } else { S.kickPending = false; schedule(); }
+      renderAll();
+    }
+  }
+}
+/*
+ * Poll timing runs in a small Web Worker. Browsers slow timers in background tabs (Chrome wakes a
+ * hidden page's timers at most once a second, and can delay them much longer), which would leave
+ * holes in a history that is meant to cover 24 hours. Worker timers aren't throttled that way; the
+ * worker only keeps time and the page does the polling. If a worker can't start (or stops answering),
+ * plain page timers take over.
+ */
+const clock = { worker: null, seq: 0, fns: new Map(), due: new Map(), pingAt: 0 };
+/** Stop using the worker, and run what was waiting for it so polling carries on. */
+function clockFallback(why) {
+  if (!clock.worker) return;
+  console.warn("Llamascope: worker clock stopped (" + why + "); using page timers.");
+  try { clock.worker.terminate(); } catch {}
+  clock.worker = null; const waiting = [...clock.fns.values()]; clock.fns.clear(); clock.due.clear();
+  for (const fn of waiting) setTimeout(fn, 0);
+}
+try {
+  const src = "const t=new Map();onmessage=e=>{const[id,ms]=e.data;clearTimeout(t.get(id));t.delete(id);if(ms>=0)t.set(id,setTimeout(()=>{t.delete(id);postMessage(id)},ms))}";
+  const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+  clock.worker = new Worker(url);
+  setTimeout(() => URL.revokeObjectURL(url), 10000); // after the worker has surely loaded it
+  clock.worker.onmessage = e => { clock.pingAt = 0; const fn = clock.fns.get(e.data); clock.fns.delete(e.data); clock.due.delete(e.data); fn?.(); };
+  clock.worker.onerror = () => clockFallback("error");
+} catch { clock.worker = null; }
+function later(fn, ms) {
+  if (!clock.worker) return { t: setTimeout(fn, ms) };
+  const id = ++clock.seq; clock.fns.set(id, fn); clock.due.set(id, Date.now() + ms); clock.worker.postMessage([id, ms]); return { id };
+}
+/**
+ * A worker that loaded but stopped answering would stop polling for good: notice it and fall back. A late timer
+ * alone proves nothing (after a laptop sleep or a frozen tab every timer is late, the page's own too), so the worker
+ * is asked to answer first (id 0, nothing waits on it), and only silence after that counts.
+ */
+function clockWatchdog() {
+  if (!clock.worker) return;
+  const now = Date.now();
+  if (clock.pingAt) { if (now - clock.pingAt > 2000) clockFallback("no answer"); return; }
+  for (const d of clock.due.values()) if (now > d + 2000) { clock.pingAt = now; clock.worker.postMessage([0, 0]); return; }
+}
+function cancel(h) {
+  if (!h) return;
+  if (h.id) { clock.fns.delete(h.id); clock.due.delete(h.id); clock.worker?.postMessage([h.id, -1]); } else clearTimeout(h.t);
+}
+const canPoll = () => !S.paused && !!S.baseUrl && !(cfg.pauseHidden && document.hidden);
+/** Next poll one interval after the last one started, so the rhythm holds even when a poll runs long. */
+function schedule() {
+  cancel(S.timer); S.timer = null;
+  if (canPoll()) S.timer = later(tick, Math.max(100, cfg.interval - (Date.now() - S.tickStart)));
+}
+/** Poll now; if a poll is running, poll again as soon as it ends. */
+function kick() { cancel(S.timer); S.timer = null; if (!canPoll()) return; if (S.ticking) S.kickPending = true; else tick(); }
+
+/** The API key for one server: kept for this session, and saved in the browser only if the user ticked "Remember". */
+function setKey(url, key, remember) {
+  S.sessionKeys[url] = key;
+  if (remember && key) cfg.apiKeys[url] = key; else delete cfg.apiKeys[url];
+}
+function connect(raw, fromBoot = false) {
+  const url = normalizeUrl(raw);
+  if (!url) return;
+  S.gen++; cancel(S.timer);
+  const fromUrl = fromBoot ? new URL(location.href).searchParams.get("model") : null;
+  Object.assign(S, { baseUrl: url, mode: null, routerProps: null, models: [], selected: fromUrl, userPicked: !!fromUrl, per: {}, sleep: {},
+    timer: null, ticking: false, kickPending: false, view: null, busyAct: null, conn: { state: "connecting", rtt: NaN, health: [], authFailed: false, lastError: "" } });
+  // a key entered in Settings before any server was chosen is for the first one chosen
+  if (S.pendingKey) { setKey(url, S.pendingKey.key, S.pendingKey.remember); S.pendingKey = null; }
+  S.apiKey = cfg.apiKeys[url] || S.sessionKeys[url] || "";
+  $("serverInput").value = url;
+  cfg.lastServer = url; cfg.servers = [url, ...cfg.servers.filter(s => s !== url)].slice(0, 8); store.save(cfg);
+  renderSaved();
+  setUrlParams({ server: url }, fromUrl ? [] : ["model"]);
+  renderAll(); tick();
+}
+function renderSaved() { setHtml("savedServers", cfg.servers.map(s => `<option value="${esc(s)}">`).join("")); }
+
+function setPaused(v) {
+  S.paused = v; const b = $("pauseBtn"); // the icon follows aria-pressed (CSS)
+  b.setAttribute("aria-pressed", String(v)); b.title = v ? "Resume updates (P)" : "Pause updates (P)";
+  if (v) { cancel(S.timer); S.timer = null; } else kick();
+  renderConn();
+}
+
+function toggleTheme() {
+  const isDark = getComputedStyle(document.documentElement).colorScheme.includes("dark");
+  cfg.theme = isDark ? "light" : "dark"; document.documentElement.dataset.theme = cfg.theme; store.save(cfg); drawCharts();
+}
+
+/** A CSV text cell: quoted when needed, and never read as a formula by a spreadsheet (= + - @ at the start). */
+const csvCell = v => { v = /^[=+\-@\t\r]/.test(v) ? "'" + v : v; return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
+/** CSV of the model on screen, or (all) every model with history, one file with a model column, sorted by time. */
+function csvText(all) {
+  const ids = all ? Object.keys(S.per).filter(id => S.per[id].series.t.length) : S.selected && S.per[S.selected]?.series.t.length ? [S.selected] : [];
+  if (!ids.length) return null;
+  const rows = [];
+  for (const id of ids) {
+    const s = S.per[id].series;
+    for (let i = 0; i < s.t.length; i++) rows.push([s.t[i], id, FIELDS.map(f => Number.isFinite(s.v[f][i]) ? String(+s.v[f][i].toFixed(4)) : "")]);
+  }
+  if (all) rows.sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : 1));
+  const head = ["time", ...(all ? ["model"] : []), ...Object.values(COLUMNS)];
+  return [head.join(","), ...rows.map(([t, id, v]) => [new Date(t).toISOString(), ...(all ? [csvCell(id)] : []), ...v].join(","))].join("\n");
+}
+function exportCsv(all = false) {
+  const text = csvText(all); if (text == null) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+  a.download = `llamascope-${all ? "all-models" : shortName(S.selected).replace(/[^\w.-]+/g, "_")}-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.csv`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+/**
+ * Load or unload the model on screen. The button says "Loading…" / "Unloading…" from the click until a /models
+ * reply asked for after the server answered shows the new status (see tick), and ignores clicks meanwhile.
+ */
+async function modelAction(act) {
+  const id = S.selected; if (!id || S.busyAct) return;
+  if (act === "unload" && !confirm(`Unload ${shortName(id)}? Requests in progress on it will fail.`)) return;
+  S.busyAct = { id, act, doneAt: 0 }; renderHero();
+  const r = await api(act === "load" ? "/models/load" : "/models/unload", { method: "POST", body: { model: id } });
+  if (r.stale) return; // the user switched servers meanwhile
+  logEvent(r.ok ? "info" : "critical", r.ok ? `${act === "load" ? "Load" : "Unload"} requested for ${shortName(id)}.` : `Couldn't ${act} ${shortName(id)}: ${r.error}.`);
+  if (r.ok) S.busyAct.doneAt = Date.now(); else { S.busyAct = null; renderHero(); }
+  kick();
+}
+
+// charts
+new TimeChart($("ch-gen"), { series: [{ key: "gen", label: "Generation", color: "--s-gen", area: true }], fmt: v => fmtNum(v) + " tok/s" });
+new TimeChart($("ch-prefill"), { series: [{ key: "prefill", label: "Prompt", color: "--s-prefill", area: true,
+  rise: true, why: "pfUnknown", whyTip: k => k === 2 ? "prompt too short to time" : "reading a prompt, timing it" }], fmt: v => fmtNum(v) + " tok/s",
+  tipExtra: (s, i) => (s.v.pfUnknown[i] === 3 ? [["Timed once enough of the prompt was read", ""]] : []) });
+new TimeChart($("ch-conc"), { series: [{ key: "busy", label: "Busy slots", color: "--s-busy", step: true }, { key: "deferred", label: "Waiting", color: "--s-deferred", step: true }],
+  fmt: v => fmtNum(v, 0), fmtAvg: v => fmtNum(v, 1), minMax: 2, refs: p => [{ value: int(p?.props?.total_slots), label: `${int(p?.props?.total_slots)} slots` }] });
+// Speculative decoding: tokens per verification step over time, under the most possible for the same
+// requests (1 + drafted per step, its own line because mixed methods change it), against "nothing accepted"
+// (1: not break-even, since checking drafts costs time) and a guide (2), left out when the most possible is 2 or less.
+new TimeChart($("ch-spec"), { series: [{ key: "specLen", label: "Tokens per step", color: "--s-busy", step: true },
+    { key: "specMax", label: "Most possible", color: "--text-3", step: true, dash: [10, 5] }],
+  fmt: v => nfx(v, 2), fmtAvg: v => nfx(v, 2), minMax: 2, empty: "Shows while the model generates",
+  yMax: v => v > 0 && v <= 9 ? Math.max(2, Math.ceil(v)) : NaN, // a whole-number top; taller ranges get round steps
+  refs: () => { const k = draftLength(S.selected), out = [{ value: 1, label: "nothing accepted 1" }];
+    if (!(k <= 1)) out.push({ value: 2, label: "guide 2" });
+    return out; },
+  tipExtra: (s, i) => [["From", ["last value", "live estimate", "finished requests"][s.v.specSrc[i]] || "—"], ["Drafted tokens accepted", Number.isFinite(s.v.specAcc[i]) ? Math.round(s.v.specAcc[i] * 100) + "%" : "—"],
+                       ["Output from drafts", s.v.specLen[i] > 0 ? Math.round((1 - 1 / s.v.specLen[i]) * 100) + "%" : "—"]] });
+new TimeChart($("ch-tpot"), { series: [{ key: "tpot", label: "Per token", color: "--s-tpot" }], fmt: v => fmtNum(v, 0) + " ms",
+  refs: () => [{ value: cfg.thresholds.tpotWarn, label: `warning ${cfg.thresholds.tpotWarn} ms`, color: "--warning", include: false }, { value: cfg.thresholds.tpotCrit, label: `critical ${cfg.thresholds.tpotCrit} ms`, color: "--critical", include: false }],
+  empty: "Shows while the model is generating" });
+
+// events
+// Enter connects. Enter on the server already in use only polls it again: reconnecting would wipe its history.
+$("serverForm").addEventListener("submit", e => { e.preventDefault(); connectOrRefresh($("serverInput").value); });
+function connectOrRefresh(raw) {
+  const url = normalizeUrl(raw);
+  if (!url) return;
+  if (url === S.baseUrl) { $("serverInput").value = url; renderConn(); kick(); return; }
+  connect(url);
+}
+$("serverInput").addEventListener("input", e => {
+  // picking an entry from the saved-servers list connects right away; typing never does
+  const v = e.target.value.trim();
+  if ((e.inputType === "insertReplacementText" || e.inputType === undefined) && cfg.servers.includes(normalizeUrl(v))) { connectOrRefresh(v); return; }
+  renderConn();
+});
+$("serverInput").addEventListener("keydown", e => {
+  if (e.key === "Escape") { e.target.value = S.baseUrl; renderConn(); }
+});
+$("modelList").addEventListener("click", e => { const b = e.target.closest(".model-item"); if (b) selectModel(b.dataset.id); });
+$("modelList").addEventListener("keydown", e => {
+  if (!["ArrowDown", "ArrowUp"].includes(e.key)) return;
+  const items = [...document.querySelectorAll(".model-item")]; const i = items.indexOf(document.activeElement);
+  const n = items[i + (e.key === "ArrowDown" ? 1 : -1)]; if (n) { e.preventDefault(); n.focus(); }
+});
+$("modelFilter").addEventListener("input", renderRail);
+$("heroActions").addEventListener("click", e => { const b = e.target.closest("[data-act]"); if (b) modelAction(b.dataset.act); });
+$("intervalSel").addEventListener("change", e => { choose("interval", +e.target.value); kick(); });
+$("windowSel").addEventListener("change", e => setWindow(+e.target.value));
+$("pauseBtn").addEventListener("click", () => setPaused(!S.paused));
+$("themeBtn").addEventListener("click", toggleTheme);
+// download menu: placed under its button; each choice downloads and closes it.
+// Browsers without popovers download the model on screen directly.
+if (!HTMLElement.prototype.hasOwnProperty("popover")) $("csvBtn").addEventListener("click", () => exportCsv(false));
+$("csvMenu").addEventListener("beforetoggle", e => {
+  if (e.newState !== "open") return;
+  const r = $("csvBtn").getBoundingClientRect(), m = $("csvMenu");
+  m.style.top = r.bottom + 6 + "px"; m.style.right = Math.max(8, innerWidth - r.right) + "px";
+});
+$("csvMenu").addEventListener("toggle", e => {
+  if (e.newState !== "open") return;
+  const has = id => !!S.per[id]?.series.t.length;
+  $("csvOne").disabled = !(S.selected && has(S.selected));
+  $("csvOne").textContent = S.selected ? `This model (${shortName(S.selected)})` : "This model";
+  $("csvAll").disabled = !Object.keys(S.per).some(has);
+  ($("csvOne").disabled ? $("csvAll") : $("csvOne")).focus();
+});
+$("csvMenu").addEventListener("click", e => { const b = e.target.closest("[data-csv]"); if (!b) return; exportCsv(b.dataset.csv === "all"); $("csvMenu").hidePopover(); });
+$("clearEvents").addEventListener("click", () => { S.events = []; renderEvents(); });
+$("settingsBtn").addEventListener("click", () => {
+  $("apiKey").value = S.baseUrl ? S.apiKey : S.pendingKey?.key || "";
+  $("rememberKey").checked = S.baseUrl ? !!cfg.apiKeys[S.baseUrl] : !!S.pendingKey?.remember;
+  $("tpotWarn").value = cfg.thresholds.tpotWarn; $("tpotCrit").value = cfg.thresholds.tpotCrit; $("rttWarn").value = cfg.thresholds.rttWarn;
+  $("slotsWhenBusy").checked = cfg.slotsWhenBusy; $("pauseHidden").checked = cfg.pauseHidden;
+  $("settings").returnValue = ""; $("settings").showModal();
+});
+$("settings").addEventListener("close", () => {
+  if ($("settings").returnValue !== "save") return;
+  const key = $("apiKey").value.trim(), remember = $("rememberKey").checked;
+  if (S.baseUrl) { S.apiKey = key; setKey(S.baseUrl, key, remember); }
+  else S.pendingKey = key ? { key, remember } : null; // used by the first server connected to
+  const num = id => { const v = +$(id).value; return v > 0 ? v : DEFAULTS.thresholds[id]; }; // the fields are named like the settings
+  const w = num("tpotWarn"), c = num("tpotCrit");
+  cfg.thresholds = { tpotWarn: Math.min(w, c), tpotCrit: Math.max(w, c), rttWarn: num("rttWarn") };
+  cfg.slotsWhenBusy = $("slotsWhenBusy").checked; cfg.pauseHidden = $("pauseHidden").checked;
+  store.save(cfg);
+  if (S.baseUrl) { S.conn.authFailed = false; kick(); }
+  renderAll();
+});
+document.addEventListener("keydown", e => {
+  if (e.target.closest("input, select, textarea, dialog, [popover]") || e.metaKey || e.ctrlKey || e.altKey) return;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (key === "p") setPaused(!S.paused);
+  else if (e.key === "+" || e.key === "=") zoomStep(-1);
+  else if (e.key === "-" || e.key === "_") zoomStep(1);
+  else if (e.key === "0" || (e.key === "Escape" && S.view)) goLive();
+  else if (key === "t") toggleTheme();
+  else if (e.key === "/") { e.preventDefault(); $("modelFilter").focus(); }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && S.dirty) renderAll();
+  if (!cfg.pauseHidden) return;
+  if (document.hidden) { cancel(S.timer); S.timer = null; } else kick();
+});
+// models that stopped reporting (unloaded, removed) still lose readings older than 24 h
+setInterval(() => { const now = Date.now(); for (const p of Object.values(S.per)) p.series.trim(now); }, 60000);
+// keep the live time axis sliding between polls (a poll that just drew is enough)
+setInterval(() => { clockWatchdog(); if (!S.paused && !S.hoverT && !S.view && !document.hidden && Date.now() - drawnAt > 900) drawCharts(); }, 1000);
+$("zoomIn").addEventListener("click", () => zoomStep(-1));
+$("zoomOut").addEventListener("click", () => zoomStep(1));
+$("zoomLive").addEventListener("click", goLive);
+
+// sidebar width: drag the handle, or focus it and use ← → (Shift for bigger steps), Home, End, Enter to reset
+const RAIL = { def: DEFAULTS.railWidth, min: 200, max: () => Math.max(260, Math.min(640, Math.round(window.innerWidth * 0.5))) };
+let railW = RAIL.def;
+function setRailWidth(w, save = false) {
+  railW = Math.round(Math.min(Math.max(+w || RAIL.def, RAIL.min), RAIL.max()));
+  document.documentElement.style.setProperty("--rail-w", railW + "px");
+  const h = $("railResizer");
+  h.setAttribute("aria-valuenow", railW); h.setAttribute("aria-valuemax", RAIL.max()); h.setAttribute("aria-valuetext", `${railW} pixels wide`);
+  if (save) { cfg.railWidth = railW; store.save(cfg); }
+}
+(() => {
+  const h = $("railResizer");
+  h.addEventListener("pointerdown", e => {
+    if (e.button !== 0) return;
+    e.preventDefault(); h.setPointerCapture(e.pointerId); document.body.classList.add("resizing");
+    const left = $("rail").getBoundingClientRect().left;
+    const move = ev => setRailWidth(ev.clientX - left);
+    const end = () => {
+      h.removeEventListener("pointermove", move); h.removeEventListener("pointerup", end); h.removeEventListener("pointercancel", end);
+      document.body.classList.remove("resizing"); setRailWidth(railW, true);
+    };
+    h.addEventListener("pointermove", move); h.addEventListener("pointerup", end); h.addEventListener("pointercancel", end);
+  });
+  h.addEventListener("dblclick", () => setRailWidth(RAIL.def, true));
+  h.addEventListener("keydown", e => {
+    const step = e.shiftKey ? 64 : 16;
+    const w = { ArrowLeft: railW - step, ArrowRight: railW + step, Home: RAIL.min, End: RAIL.max(), Enter: RAIL.def }[e.key];
+    if (w !== undefined) { e.preventDefault(); setRailWidth(w, true); }
+  });
+  window.addEventListener("resize", () => setRailWidth(cfg.railWidth || RAIL.def));
+  // keep the sidebar's sticky offset equal to the top bar's real height (it can wrap on narrow windows)
+  const bar = document.querySelector(".topbar");
+  new ResizeObserver(() => document.documentElement.style.setProperty("--topbar-h", bar.offsetHeight + "px")).observe(bar);
+  // Speculative decoding spans the full width, but its legend belongs to the chart: end it 8px inside the chart's right
+  // edge, as on every other chart (header padding 16px, chart margin 8px), whether or not the views beside it wrap
+  const specChart = $("ch-spec"), specLegend = $("lg-spec");
+  new ResizeObserver(() => {
+    const gap = specLegend.parentElement.getBoundingClientRect().right - specChart.getBoundingClientRect().right - 8;
+    specLegend.style.marginRight = Math.max(0, gap) + "px";
+  }).observe(specChart);
+})();
+
+// boot
+(function boot() {
+  if (cfg.theme) document.documentElement.dataset.theme = cfg.theme;
+  setRailWidth(cfg.railWidth || RAIL.def);
+  const params = new URL(location.href).searchParams;
+  // a link's refresh and window apply to this page only: the saved ones stay for the next visit without the link
+  for (const [key, choices] of [["interval", INTERVALS], ["window", WINDOWS]]) {
+    const v = +params.get(key);
+    if (choices.includes(v) && v !== cfg[key]) { linkOverride[key] = cfg[key]; cfg[key] = v; }
+  }
+  $("intervalSel").value = String(cfg.interval); $("windowSel").value = String(cfg.window);
+  document.querySelector(".brand").title = `Llamascope ${VERSION}`;
+  renderSaved(); renderEvents();
+  const server = params.get("server") || cfg.lastServer;
+  renderAll();
+  if (server) connect(server, true); else $("serverInput").focus();
+})();
+</script>
+</body>
+</html>
