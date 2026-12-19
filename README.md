@@ -7,8 +7,6 @@ One HTML file. No install, no dependencies, nothing sent anywhere except your se
 > **Disclosure:** Llamascope was built with the assistance of AI. The dashboard
 > itself sends nothing anywhere except the llama.cpp server you point it at.
 
-![Llamascope dashboard](docs/screenshot.png)
-
 | Dark theme | Light theme |
 |---|---|
 | ![Llamascope, dark theme](docs/dark.png) | ![Llamascope, light theme](docs/light.png) |
