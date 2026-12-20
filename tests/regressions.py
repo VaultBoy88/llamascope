@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Regression tests for Llamascope. Each check is a bug found in a release review (1.0, 1.1, 2.0, 2.0 final, 2.0.1, 2.0.3).
+Regression tests for Llamascope. Each check is a bug found in a release review (1.0, 1.1, 2.0, 2.0 final, 2.0.1, 2.0.3, 2.0.4).
 
   pip install playwright && playwright install chromium
   python3 tests/regressions.py
@@ -239,6 +239,7 @@ async def main():
         await review_final(browser)
         await review_2_0_1(browser)
         await review_2_0_3(browser)
+        await review_2_0_4(browser)
 
         # Long prefill on an idle server: live prompt speed, no false latency
         pg = await page(f"{PAGE}?server=http://127.0.0.1:8795&interval=1000&model={QWEN}")
@@ -717,6 +718,30 @@ async def review_2_0_3(browser):
           held == ["Unloading…", "true"] and done == [None, "Load model"], f"while exiting {held}, after {done}")
     await ctx.close()
     check("no page errors in the 2.0.3 review checks", not errors, str(errors[:2]))
+
+
+async def review_2_0_4(browser):
+    """Bugs found after 2.0.3. Each fails on 2.0.3."""
+    errors = []
+    ctx = await browser.new_context(viewport={"width": 1500, "height": 1000}); pg = await ctx.new_page()
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    await pg.goto(f"{PAGE}?server={MOCK}&interval=1000&model={QWEN}"); await pg.wait_for_timeout(2500)
+    chips = "document.getElementById('heroChips').innerText.replace(/\\s+/g, ' ').trim()"
+
+    # "trained context" came from /models' context_length, which llama.cpp gives as the slot context: both chips showed
+    # the same number. The trained context is meta.n_ctx_train, reported while the model runs.
+    loaded = await pg.evaluate(chips)
+    details = await pg.evaluate("[...document.querySelectorAll('#details dt')].map(dt => dt.textContent + ': ' + dt.nextElementSibling.textContent).join('; ')")
+    await pg.evaluate(f"selectModel({LLAMA!r})"); await pg.wait_for_timeout(300)
+    unloaded = await pg.evaluate(chips)
+    check("a loaded model shows its slot context and its trained context, each from its own field",
+          "32.8k context per slot" in loaded and "262.1k trained context" in loaded
+          and "Slots: 2 × 32,768 tokens" in details and "Trained context: 262,144 tokens" in details,
+          f"{loaded!r}; details: {details[:240]!r}")
+    check("a model that isn't running shows the slot context it will run with, and no trained context (llama.cpp doesn't report it)",
+          "8,192 context per slot" in unloaded and "trained" not in unloaded, repr(unloaded))
+    await ctx.close()
+    check("no page errors in the 2.0.4 review checks", not errors, str(errors[:2]))
 
 
 if __name__ == "__main__":

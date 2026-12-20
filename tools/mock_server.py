@@ -319,7 +319,7 @@ def slot_json(m, s):
 
 def model_entry(m):
     status = {"value": m.status, "args": ["llama-server", "--host", "127.0.0.1", "--port", str(m.port or 0), "--alias", m.id,
-                                          "--ctx-size", str(m.n_ctx), "--parallel", str(m.n_slots), "--metrics"]
+                                          "--ctx-size", str(m.n_ctx * m.n_slots), "--parallel", str(m.n_slots), "--metrics"]
                                  + (["--spec-type", m.spec] if m.spec != "none" and not m.spec_hidden else [])}
     if m.failed:
         status.update(failed=True, exit_code=1)
@@ -330,7 +330,9 @@ def model_entry(m):
         "created": int(time.time()), "status": status,
         "architecture": {"input_modalities": ["text", "image"] if "/gemma-3-" in m.id else ["text"],
                          "output_modalities": ["embeddings"] if "embedding" in m.id else ["text"]},
-        "source": "cache", "can_remove": True, "context_length": m.ctx_train,
+        # like llama.cpp: context_length is the slot context (per request), in every load state; the trained context
+        # is only in the running child's meta below
+        "source": "cache", "can_remove": True, "context_length": m.n_ctx,
         "memory": {
             "status": "measured",
             "min": None, "max": None,
@@ -347,7 +349,7 @@ def model_entry(m):
         },
     }
     if m.running:
-        entry["meta"] = {"n_params": int(weights * 1.9e9), "size": int(weights * gib), "n_ctx_train": m.ctx_train}
+        entry["meta"] = {"n_params": int(weights * 1.9e9), "size": int(weights * gib), "n_ctx": m.n_ctx, "n_ctx_train": m.ctx_train}
     return entry
 
 

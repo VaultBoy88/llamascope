@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.4 — 2026-12-20
+- "Trained context" showed the slot context, so it always matched "context per slot". It was read from `/models`'
+  `context_length`, which llama.cpp gives as the slot context (the window a request can use), not the trained one. The
+  trained context now comes from `meta.n_ctx_train`, the GGUF's own figure, which llama.cpp reports while the model's
+  process runs (loaded, loading or sleeping). A model that isn't running shows no trained context, since llama.cpp
+  doesn't report it then. It does show the slot context it will run with, from `context_length`.
+- Model details has a "Trained context" row. There and in "Slots", context sizes are exact (32,768 tokens, not 32.8k),
+  so the two compare at a glance.
+- The mock server reports both as llama.cpp does: `context_length` is the slot context, the trained context is only in a
+  running model's `meta`, and `--ctx-size` in its launch arguments is the total (slots × slot context). It had set
+  `context_length` to the trained context, the dashboard's mistake, which is why no test caught it.
+- 2 new checks in `tests/regressions.py` (`review_2_0_4`), each failing on 2.0.3.
+
 ## 2.0.3 — 2026-12-19
 Full code review of 2.0.2: bug fixes, cleanup and two speedups. What is collected and how each number is computed are
 unchanged, apart from the fixes below.

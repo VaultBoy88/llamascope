@@ -12,7 +12,7 @@ at commit `aa16847` (7 Dec 2026). When llama.cpp changes, update this file first
 |---|---|---|---|
 | `GET /health` | router itself, public (no API key) | liveness, round-trip time | none |
 | `GET /props` | router-level: `role`, `max_instances`, `models_autoload`, `build_info` | mode detection | none |
-| `GET /models` | list with `status.value`, `status.args`, `memory`, `context_length`, `architecture` | model rail, selection, memory | none (`?reload=1` rescans disk, never sent) |
+| `GET /models` | list with `status.value`, `status.args`, `memory`, `context_length` (the slot context, in every load state), `meta.n_ctx_train` (the trained context, only while the model runs), `architecture` | model rail, selection, memory, context sizes | none (`?reload=1` rescans disk, never sent) |
 | `GET /props?model=X&autoload=false` | instance props: `total_slots`, `default_generation_settings.n_ctx`, `model_path`, `modalities`, `is_sleeping` | slot count, context size | none (bypasses sleep) |
 | `GET /metrics?model=X&autoload=false` | Prometheus text | all rates | **resets the `*_tokens_seconds` gauges** (see §3) |
 | `GET /slots?model=X&autoload=false` | per-slot JSON | slot lanes, live generation speed | **wakes a sleeping instance and resets its idle timer** |

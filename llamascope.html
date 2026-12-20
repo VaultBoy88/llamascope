@@ -566,7 +566,7 @@ dialog .actions { display: flex; flex-direction: row-reverse; justify-content: f
 <script>
 "use strict";
 /* ═════════════════════════ §1 config & persistence ═════════════════════════ */
-const VERSION = "2.0.3";
+const VERSION = "2.0.4";
 const RETENTION_SEC = 24 * 3600;     // history kept in memory per model, whatever the visible window
 const CACHE_WINDOW_SEC = 120;         // window for the live prompt-cache reuse tile
 const PROPS_REFRESH_MS = 30000;       // a model's /props is read again this often…
@@ -1558,7 +1558,10 @@ function renderHero() {
   setHtml("heroTitle", `${esc(p.name)}${p.quant ? ` <span class="quant">${esc(p.quant)}</span>` : ""}`);
   const c = [];
   c.push(`<span class="chip"><span class="sdot" data-s="${esc(st)}"></span><b>${esc(statusLabel(st))}</b></span>`);
-  const slots = int(props?.total_slots), nctx = int(props?.default_generation_settings?.n_ctx), train = int(m.context_length);
+  // context per slot: /props, or before it is read (a model not running) /models' context_length, which llama.cpp gives
+  // in every load state as the slot context the model runs with. Trained context: the GGUF's, which /models has only
+  // while the model's process runs (meta.n_ctx_train); never context_length.
+  const slots = int(props?.total_slots), nctx = int(props?.default_generation_settings?.n_ctx) || int(m.context_length), train = int(m.meta?.n_ctx_train);
   if (slots > 0) c.push(`<span class="chip"><b class="num">${fmtNum(slots, 0)}</b> slots</span>`);
   if (nctx > 0) c.push(`<span class="chip"><b class="num">${fmtNum(nctx)}</b> context per slot</span>`);
   if (train > 0) c.push(`<span class="chip"><b class="num">${fmtNum(train)}</b> trained context</span>`);
@@ -1758,7 +1761,9 @@ function renderDetails() {
   if (int(meta.n_params) > 0) add("Parameters", fmtNum(int(meta.n_params)));
   if (int(meta.size) > 0) add("Size on disk", fmtBytes(int(meta.size)));
   const slots = int(props.total_slots), nctx = int(props.default_generation_settings?.n_ctx);
-  if (slots > 0) add("Slots", `${fmtNum(slots, 0)} × ${fmtNum(nctx, 0)} tokens`);
+  // context sizes exact here (32,768, not 32.8k), so the slot and trained context compare at a glance
+  if (slots > 0) add("Slots", `${fmtNum(slots, 0)}${nctx > 0 ? ` × ${nf(nctx, 0)} tokens` : ""}`);
+  if (int(meta.n_ctx_train) > 0) add("Trained context", `${nf(int(meta.n_ctx_train), 0)} tokens`);
   if (met.n_tokens_max > 0) add("Longest sequence", `${fmtNum(met.n_tokens_max, 0)} tokens${nctx > 0 ? ` (${Math.round((met.n_tokens_max / nctx) * 100)}% of a slot)` : ""}`);
   if (Number.isFinite(met.tokens_predicted_total)) add("Since start", `${fmtNum(met.prompt_tokens_total + (met.prompt_tokens_cached_total || 0), 0)} prompt tokens read, ${fmtNum(met.tokens_predicted_total, 0)} generated`);
   const spec = specTypes(m.id);
