@@ -31,8 +31,11 @@ One HTML file. No install, no dependencies, nothing sent anywhere except your se
    llama-server --models-dir ~/models --metrics --host 0.0.0.0 --port 8080
    ```
 
-2. Open `llamascope.html` in a desktop browser (double-click works), enter
-   `http://<server>:8080`, press **Enter**.
+2. [Download `llamascope.html`](https://raw.githubusercontent.com/VaultBoy88/llamascope/main/llamascope.html)
+   (or grab a release zip from
+   [Releases](https://github.com/VaultBoy88/llamascope/releases)), open it in a
+   desktop browser (double-click works), enter `http://<server>:8080`, press
+   **Enter**.
 
 Link straight to a server and model:
 `llamascope.html?server=http://10.0.0.5:8080&model=ggml-org/gemma-3-4b-it-GGUF:Q4_K_M&interval=2000&window=900`
